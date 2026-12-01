@@ -41,7 +41,8 @@ An interactive [Isodia](https://github.com/ericjuta/isodia-mcp) architecture wal
 | 4. `s3-decoy-store` | Read-Only S3 Decoy | `artexpot-s3` | [`s3-decoy-store.png`](docs/walkthrough/cards/s3-decoy-store.png) |
 | 5. `passive-tls-tarpit` | Passive TLS Tarpit | `ReplayCache` | [`passive-tls-tarpit.png`](docs/walkthrough/cards/passive-tls-tarpit.png) |
 | 6. `artexpot-shield` | artexpot-shield Web Deception | `artexpot-shield` | [`artexpot-shield.png`](docs/walkthrough/cards/artexpot-shield.png) |
-| 7. `formal-verification` | Formal Verification & Conformance | `everystate CLI` | [`formal-verification.png`](docs/walkthrough/cards/formal-verification.png) |
+| 7. `shield-trust-boundary` | Shield Trust Boundary | `Edge listener :18070` | [`shield-trust-boundary.png`](docs/walkthrough/cards/shield-trust-boundary.png) |
+| 8. `formal-verification` | Formal Verification & Conformance | `everystate CLI` | [`formal-verification.png`](docs/walkthrough/cards/formal-verification.png) |
 
 Preview interactively with `isodia-mcp`:
 
