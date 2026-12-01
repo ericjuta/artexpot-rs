@@ -1085,7 +1085,7 @@ mod tests {
         .unwrap();
         let cert_der = CertificateDer::from(certified.cert.der().to_vec());
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            certified.key_pair.serialize_der(),
+            certified.signing_key.serialize_der(),
         ));
 
         let mut roots = RootCertStore::empty();
