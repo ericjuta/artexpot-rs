@@ -3,7 +3,6 @@ use artexpot_listener::{
     generate_self_signed_tls, parse_allowlist, serve, write_secret_file,
 };
 use clap::Parser;
-use rand::RngCore;
 use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -50,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hex::decode(fs::read_to_string(&token_path)?.trim())?
     } else {
         let mut key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut key);
+        rand::fill(&mut key);
         write_secret_file(&token_path, format!("{}\n", hex::encode(key)).as_bytes())?;
         key.to_vec()
     };

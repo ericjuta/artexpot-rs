@@ -6,7 +6,6 @@
 
 use hmac::{Hmac, KeyInit, Mac};
 use num_bigint::BigUint;
-use rand::RngCore;
 use rsa::pkcs1v15::{Signature, SigningKey, VerifyingKey};
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use rsa::signature::{SignatureEncoding, Signer, Verifier};
@@ -16,28 +15,6 @@ use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-
-/// Adapter exposing OS randomness (`rand::rngs::OsRng`) to `rsa` 0.10's `rand_core` 0.10 traits.
-struct RsaOsRng;
-
-impl rsa::rand_core::TryRng for RsaOsRng {
-    type Error = core::convert::Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        Ok(rand::rngs::OsRng.next_u32())
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        Ok(rand::rngs::OsRng.next_u64())
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        rand::rngs::OsRng.fill_bytes(dst);
-        Ok(())
-    }
-}
-
-impl rsa::rand_core::TryCryptoRng for RsaOsRng {}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -103,9 +80,8 @@ pub fn validate_dh_public(bytes: &[u8; DH_BYTES]) -> Result<BigUint, CryptoError
 
 /// Generate a fresh 256-bit DH private exponent (>= 2) and its public value `g^exp mod P`.
 pub fn generate_dh_keypair() -> (BigUint, [u8; DH_BYTES]) {
-    let mut rng = rand::thread_rng();
     let mut buf = [0u8; 32];
-    rng.fill_bytes(&mut buf);
+    rand::fill(&mut buf);
     let exp = BigUint::from_bytes_be(&buf) + BigUint::from(2u32);
     let pub_val = modp2048_generator().modpow(&exp, modp2048_prime());
     (exp, to_fixed_256(&pub_val))
@@ -157,7 +133,7 @@ pub fn xor_ctr(key: &[u8; 32], nonce: &[u8; NONCE_BYTES], msg: &[u8]) -> Vec<u8>
 /// `nonce(16) || ct || HMAC-SHA256(SHA256("m"||k), aad || nonce || ct)`.
 pub fn seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let mut nonce = [0u8; NONCE_BYTES];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    rand::fill(&mut nonce);
     seal_with_nonce(key, aad, plaintext, nonce)
 }
 
@@ -279,7 +255,7 @@ pub struct RsaPubJson {
 
 /// Generate an RSA PKCS#1 v1.5 signing keypair (`bits` = 3072 in production, 2048 allowed for fast tests).
 pub fn generate_rsa_keypair(bits: usize) -> Result<(String, RsaPubJson), CryptoError> {
-    let mut rng = RsaOsRng;
+    let mut rng = rand::rngs::SysRng;
     let priv_key =
         PrivateKey::new(&mut rng, bits).map_err(|e| CryptoError::Rsa(e.to_string()))?;
     let pem = priv_key

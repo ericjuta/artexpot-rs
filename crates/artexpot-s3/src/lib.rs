@@ -17,7 +17,6 @@ use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::Response;
 use md5::{Digest, Md5};
 use percent_encoding::percent_decode_str;
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -167,7 +166,7 @@ fn parse_query(raw: &str) -> BTreeMap<String, String> {
 }
 
 fn rid() -> String {
-    let n: u64 = rand::thread_rng().r#gen();
+    let n: u64 = rand::random();
     format!("{n:016X}")
 }
 
