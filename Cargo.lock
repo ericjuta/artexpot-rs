@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "artexpot-ctl"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "artexpot-listener",
  "artexpot-proto",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "artexpot-listener"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "artexpot-proto",
  "clap",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "artexpot-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64",
  "hex",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "artexpot-s3"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "artexpot-proto",
  "artexpot-shield",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "artexpot-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "artexpot-proto",
  "axum",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "artexpot-shield"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "artexpot-proto",
  "axum",
