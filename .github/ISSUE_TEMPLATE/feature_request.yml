@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a defensive capability, adapter improvement, or formal verification addition
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or defensive use case
+      description: What operational or detection gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Describe the expected behavior, configuration, and any security invariants or TLA+ spec updates involved.
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope_confirmation
+    attributes:
+      label: Defensive scope confirmation
+      options:
+        - label: This proposal is strictly defensive and contains no offensive implants, loaders, exploit builders, or remote command execution paths.
+          required: true
