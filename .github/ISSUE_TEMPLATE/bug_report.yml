@@ -1,0 +1,62 @@
+name: Bug report
+description: Report a reproducible bug in artexpot-rs binaries, Docker stack, or TLA+ verification
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected security vulnerabilities, do not open a public issue. Follow the private reporting process in `SECURITY.md`.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - artexpot-shield
+        - artexpot-s3
+        - artexpot-server
+        - artexpot-listener
+        - artexpot-ctl
+        - artexpot-proto
+        - Edge adapter (Nginx / Caddy / Cloudflare Worker)
+        - TLA+ specs / everystate verification
+        - Docker / Compose / Release packaging
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit SHA
+      placeholder: "v0.3.0 or git SHA"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS and architecture
+      placeholder: "e.g. Ubuntu 24.04 linux/arm64, macOS 15 aarch64"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the observed behavior and the expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction steps
+      placeholder: |
+        1. Run ...
+        2. Send request ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or redacted config
+      description: Redact any real keys, tokens, or internal IP addresses before posting.
+      render: shell
