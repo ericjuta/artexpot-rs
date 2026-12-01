@@ -21,20 +21,20 @@ shasum -a 256 --ignore-missing -c SHA256SUMS
 
 ## 2. Verify Multi-Arch GHCR Images and BuildKit SLSA/SPDX Attestations
 
-1. Inspect the multi-arch OCI index for each published image (`artexpot-server`, `artexpot-s3`, `artexpot-listener`, `artexpot-shield`, `artexpot-ctl`):
+1. Inspect the multi-arch OCI index for each published image (`artexpot-server`, `artexpot-s3`, `artexpot-listener`, `artexpot-shield`, `artexpot-ctl`) and confirm it lists both `linux/amd64` and `linux/arm64` platform entries plus paired `attestation-manifest` entries:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-shield:v0.3.0 --format '{{json .}}'
+docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.0
 ```
 
-2. Verify that the manifest list contains both `linux/amd64` and `linux/arm64` platform entries plus paired BuildKit attestation manifests (`vnd.docker.reference.type` equal to `"attestation-manifest"`):
+2. Inspect the embedded BuildKit SLSA provenance and SPDX SBOM attestations directly with Docker Buildx:
 
 ```sh
-crane manifest ghcr.io/ericjuta/artexpot-shield:v0.3.0 \
-  | jq '.manifests[] | {platform, digest, refType: .annotations["vnd.docker.reference.type"]}'
+docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.0 --format '{{json .Provenance}}'
+docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.0 --format '{{json .SBOM}}'
 ```
 
-3. Record the verified index digest (`sha256:...`) and pin your deployment manifest to `ghcr.io/ericjuta/artexpot-shield@sha256:<INDEX_DIGEST>`.
+3. Record the verified index digest (`sha256:...`) from step 1 and pin your deployment manifest to `ghcr.io/ericjuta/artexpot-rs/artexpot-shield@sha256:<INDEX_DIGEST>`.
 
 ## 3. Verify Keyless Cosign Signatures and GitHub Attestations (Public Releases)
 
@@ -45,15 +45,15 @@ Run these steps for public releases or workflow runs triggered with `enable_publ
 ```sh
 cosign verify-blob SHA256SUMS \
   --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity-regexp='^https://github\.com/ericjuta/artexpot-rs/\.github/workflows/release\.yml@refs/tags/' \
+  --certificate-identity-regexp='^https://github\.com/ericjuta/artexpot-rs/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 ```
 
 2. Verify each container image index digest with Cosign:
 
 ```sh
-cosign verify "ghcr.io/ericjuta/artexpot-shield@sha256:<INDEX_DIGEST>" \
-  --certificate-identity-regexp='^https://github\.com/ericjuta/artexpot-rs/\.github/workflows/release\.yml@refs/tags/' \
+cosign verify "ghcr.io/ericjuta/artexpot-rs/artexpot-shield@sha256:<INDEX_DIGEST>" \
+  --certificate-identity-regexp='^https://github\.com/ericjuta/artexpot-rs/\.github/workflows/release\.yml@' \
   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 ```
 
@@ -61,7 +61,7 @@ cosign verify "ghcr.io/ericjuta/artexpot-shield@sha256:<INDEX_DIGEST>" \
 
 ```sh
 gh attestation verify artexpot-rs-v0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo ericjuta/artexpot-rs
-gh attestation verify oci://ghcr.io/ericjuta/artexpot-shield@sha256:<INDEX_DIGEST> --repo ericjuta/artexpot-rs
+gh attestation verify "oci://ghcr.io/ericjuta/artexpot-rs/artexpot-shield@sha256:<INDEX_DIGEST>" --repo ericjuta/artexpot-rs
 ```
 
 ## 4. Verify Repository Walkthrough Checksums
