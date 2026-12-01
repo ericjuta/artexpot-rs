@@ -8,6 +8,7 @@
 //! - `NoStalePolicyClobber`
 
 use crate::config::ShieldMode;
+use artexpot_proto::state::append_jsonl_default;
 use artexpot_proto::trace::TraceRecorder;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Default retention window for disk-persisted edge nonces (exceeds the ±60s edge clock skew window).
+pub const DEFAULT_NONCE_RETENTION_SECS: u64 = 300;
+/// Default maximum entries kept in `seen_nonces.log` before flock-guarded compaction runs.
+pub const DEFAULT_MAX_NONCES: usize = 16_384;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -157,6 +163,10 @@ struct StoreInner {
     budgets: HashMap<String, BudgetWindow>,
     seen_nonces_mem: HashSet<String>,
     seen_nonces_disk: HashSet<String>,
+    nonce_timestamps: HashMap<String, u64>,
+    nonce_disk_lines: usize,
+    nonce_retention_secs: u64,
+    nonce_max_entries: usize,
     nonce_accepts: HashMap<String, u32>,
     policy_gen: u64,
     paused: bool,
@@ -242,15 +252,31 @@ impl DecoySessionStore {
 
         let nonce_path = state_dir.join("seen_nonces.log");
         let existed = nonce_path.exists();
+        let now = now_secs();
         let mut seen = HashSet::new();
+        let mut nonce_timestamps = HashMap::new();
         let mut accepts = HashMap::new();
+        let mut disk_lines = 0usize;
         if existed && let Ok(f) = File::open(&nonce_path) {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
-                let n = line.trim();
-                if !n.is_empty() {
+                let mut parts = line.split_whitespace();
+                let Some(n) = parts.next() else {
+                    continue;
+                };
+                disk_lines += 1;
+                let ts = parts
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(now);
+                if now.saturating_sub(ts) <= DEFAULT_NONCE_RETENTION_SECS {
                     seen.insert(n.to_string());
+                    nonce_timestamps.insert(n.to_string(), ts);
                     accepts.insert(n.to_string(), 1);
                 }
+            }
+            if disk_lines > seen.len() {
+                let _ = Self::rewrite_nonces_compacted(&nonce_path, &nonce_timestamps);
+                disk_lines = seen.len();
             }
         }
 
@@ -277,6 +303,10 @@ impl DecoySessionStore {
                 budgets: HashMap::new(),
                 seen_nonces_mem: seen.clone(),
                 seen_nonces_disk: seen,
+                nonce_timestamps,
+                nonce_disk_lines: disk_lines,
+                nonce_retention_secs: DEFAULT_NONCE_RETENTION_SECS,
+                nonce_max_entries: DEFAULT_MAX_NONCES,
                 nonce_accepts: accepts,
                 policy_gen: policy.policy_gen,
                 paused: policy.paused,
@@ -284,6 +314,45 @@ impl DecoySessionStore {
             trace,
             trace_sources: Vec::new(),
         })
+    }
+
+    fn rewrite_nonces_compacted(
+        nonce_path: &Path,
+        nonce_timestamps: &HashMap<String, u64>,
+    ) -> io::Result<()> {
+        if let Some(parent) = nonce_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = nonce_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            let mut entries: Vec<(&String, &u64)> = nonce_timestamps.iter().collect();
+            entries.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+            for (nonce, ts) in entries {
+                writeln!(f, "{nonce} {ts}")?;
+            }
+            f.sync_all()?;
+        }
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, nonce_path)?;
+        Ok(())
+    }
+
+    /// Configure nonce retention window and compaction cap (primarily for tests/tuning).
+    pub fn with_nonce_limits(self, retention_secs: u64, max_entries: usize) -> Self {
+        {
+            let mut inner = self.inner.lock().expect("store lock poisoned");
+            inner.nonce_retention_secs = retention_secs.max(1);
+            inner.nonce_max_entries = max_entries.max(1);
+        }
+        self
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -623,10 +692,19 @@ impl DecoySessionStore {
 
     /// Accept an edge/sensor nonce at most once (`EdgeNonceAcceptedAtMostOnce`).
     /// Persists immediately to `seen_nonces.log` with `sync_all()` under flock
-    /// so restarts and concurrent instances reject replays.
+    /// so restarts and concurrent instances reject replays, compacting expired
+    /// or over-cap entries atomically under the same flock.
     pub fn check_and_record_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
+        self.check_and_record_nonce_at(nonce, now_secs())
+    }
+
+    /// Timestamp-parameterized variant of `check_and_record_nonce` for deterministic testing.
+    pub fn check_and_record_nonce_at(&self, nonce: &str, now: u64) -> Result<bool, StoreError> {
         let trimmed = nonce.trim();
-        if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains('\n') {
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed.chars().any(char::is_whitespace)
+        {
             return Ok(false);
         }
         let _lock = FlockGuard::acquire(&self.state_dir)?;
@@ -634,17 +712,30 @@ impl DecoySessionStore {
         let mut inner = self.inner.lock().expect("store lock poisoned");
 
         // Reload any nonces written by another process under flock
+        let mut reloaded_lines = 0usize;
         if nonce_path.exists()
             && let Ok(f) = File::open(&nonce_path)
         {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
-                let n = line.trim();
-                if !n.is_empty() {
-                    inner.seen_nonces_mem.insert(n.to_string());
-                    inner.seen_nonces_disk.insert(n.to_string());
-                }
+                let mut parts = line.split_whitespace();
+                let Some(n) = parts.next() else {
+                    continue;
+                };
+                reloaded_lines += 1;
+                let ts = parts
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(now);
+                inner.seen_nonces_mem.insert(n.to_string());
+                inner.seen_nonces_disk.insert(n.to_string());
+                inner
+                    .nonce_timestamps
+                    .entry(n.to_string())
+                    .and_modify(|existing| *existing = (*existing).max(ts))
+                    .or_insert(ts);
             }
         }
+        inner.nonce_disk_lines = inner.nonce_disk_lines.max(reloaded_lines);
 
         if inner.seen_nonces_mem.contains(trimmed) {
             return Ok(false);
@@ -655,13 +746,21 @@ impl DecoySessionStore {
             .append(true)
             .mode(0o600)
             .open(&nonce_path)?;
-        writeln!(f, "{trimmed}")?;
+        writeln!(f, "{trimmed} {now}")?;
         f.sync_all()?;
 
         inner.seen_nonces_mem.insert(trimmed.to_string());
         inner.seen_nonces_disk.insert(trimmed.to_string());
+        inner.nonce_timestamps.insert(trimmed.to_string(), now);
+        inner.nonce_disk_lines += 1;
         let cnt = inner.nonce_accepts.entry(trimmed.to_string()).or_insert(0);
         *cnt += 1;
+
+        if inner.nonce_disk_lines > inner.nonce_max_entries {
+            Self::prune_nonces_locked(&mut inner, now);
+            let _ = Self::rewrite_nonces_compacted(&nonce_path, &inner.nonce_timestamps);
+            inner.nonce_disk_lines = inner.nonce_timestamps.len();
+        }
 
         if let Some(ref tr) = self.trace {
             let mut mem_sorted: Vec<&String> = inner.seen_nonces_mem.iter().collect();
@@ -679,14 +778,48 @@ impl DecoySessionStore {
         Ok(true)
     }
 
-    /// Append a structured telemetry line to `shield_events.jsonl`.
+    fn prune_nonces_locked(inner: &mut StoreInner, now: u64) {
+        let retention = inner.nonce_retention_secs;
+        let max_entries = inner.nonce_max_entries;
+        inner
+            .nonce_timestamps
+            .retain(|_, ts| now.saturating_sub(*ts) <= retention);
+        if inner.nonce_timestamps.len() > max_entries {
+            let mut ordered: Vec<(String, u64)> = inner
+                .nonce_timestamps
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            ordered.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let drop_count = ordered.len() - max_entries;
+            for (old_k, _) in ordered.into_iter().take(drop_count) {
+                inner.nonce_timestamps.remove(&old_k);
+            }
+        }
+        let retained: HashSet<String> = inner.nonce_timestamps.keys().cloned().collect();
+        inner.seen_nonces_mem.retain(|k| retained.contains(k));
+        inner.seen_nonces_disk.retain(|k| retained.contains(k));
+    }
+
+    /// Explicitly compact `seen_nonces.log` under flock at timestamp `now`,
+    /// pruning entries past retention or above the cap while preserving active
+    /// replay defense. Returns the count of retained nonces.
+    pub fn compact_nonces_at(&self, now: u64) -> Result<usize, StoreError> {
+        let _lock = FlockGuard::acquire(&self.state_dir)?;
+        let nonce_path = self.nonces_path();
+        let mut inner = self.inner.lock().expect("store lock poisoned");
+        Self::prune_nonces_locked(&mut inner, now);
+        Self::rewrite_nonces_compacted(&nonce_path, &inner.nonce_timestamps)?;
+        inner.nonce_disk_lines = inner.nonce_timestamps.len();
+        Ok(inner.nonce_timestamps.len())
+    }
+
+    /// Append a structured telemetry line to `shield_events.jsonl` with bounded rotation.
     pub fn append_event(&self, event: &ShieldEvent) -> io::Result<()> {
         let path = self.events_path();
-        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
         let line = serde_json::to_string(event)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        writeln!(f, "{line}")?;
-        Ok(())
+        append_jsonl_default(&path, &line)
     }
 
     /// Read the most recent `limit` JSONL events from `shield_events.jsonl`.
@@ -748,5 +881,36 @@ mod tests {
         let reloaded = DecoySessionStore::load(dir.path(), 2, 2).unwrap();
         assert!(!reloaded.check_and_record_nonce("nonce-abc").unwrap());
         assert!(reloaded.check_and_record_nonce("nonce-def").unwrap());
+    }
+
+    #[test]
+    fn nonce_log_compaction_prunes_stale_entries_while_preserving_active_replay_defense() {
+        let dir = tempdir().unwrap();
+        let store = DecoySessionStore::load(dir.path(), 4, 10)
+            .unwrap()
+            .with_nonce_limits(120, 3);
+
+        let t0 = now_secs();
+        assert!(store.check_and_record_nonce_at("n1", t0 - 200).unwrap());
+        assert!(store.check_and_record_nonce_at("n2", t0 - 150).unwrap());
+        assert!(store.check_and_record_nonce_at("n3", t0 - 10).unwrap());
+        // Fourth insert exceeds cap=3 and compacts at t0, pruning expired n1/n2 while keeping n3 and n4
+        assert!(store.check_and_record_nonce_at("n4", t0).unwrap());
+
+        let disk_lines: Vec<String> = fs::read_to_string(store.nonces_path())
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(disk_lines.len(), 2, "only active nonces n3 and n4 should remain");
+
+        // Active nonces n3 and n4 MUST still reject replays before and after restart
+        assert!(!store.check_and_record_nonce_at("n3", t0 + 1).unwrap());
+        assert!(!store.check_and_record_nonce_at("n4", t0 + 1).unwrap());
+
+        let reloaded = DecoySessionStore::load(dir.path(), 4, 10).unwrap();
+        assert!(!reloaded.check_and_record_nonce("n3").unwrap());
+        assert!(!reloaded.check_and_record_nonce("n4").unwrap());
+        assert!(reloaded.check_and_record_nonce("n5").unwrap());
     }
 }

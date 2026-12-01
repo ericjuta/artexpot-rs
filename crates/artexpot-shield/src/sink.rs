@@ -14,7 +14,7 @@
 use crate::config::MAX_BLOCK_TTL_SECS;
 use crate::store::{FlockGuard, now_secs, write_json_atomic};
 use artexpot_proto::trace::TraceRecorder;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;

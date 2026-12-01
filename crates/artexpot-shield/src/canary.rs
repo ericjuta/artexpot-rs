@@ -6,7 +6,7 @@
 //! tag) so `artexpot-s3` can statelessly verify and attribute decoy key reuse
 //! without querying `artexpot-shield` on the hot path.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand::RngCore;
 use sha2::Sha256;
 use std::fs::{self, OpenOptions};

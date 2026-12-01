@@ -6,6 +6,7 @@
 //! - `ListBuckets`, `ListObjects` V1/V2 (`prefix`, `delimiter`), `GetBucketLocation`, `HEAD`/`GET`
 //! - Canonical path-traversal protection and per-credential source attribution (`cred_src`)
 
+use artexpot_proto::state::append_jsonl_default;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
@@ -18,8 +19,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -558,13 +558,8 @@ fn append_access_log(path: &Path, rec: &serde_json::Value) {
     let Ok(_guard) = ACCESS_LOG_LOCK.lock() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
-        && let Ok(line) = serde_json::to_string(rec)
-    {
-        let _ = writeln!(f, "{line}");
+    if let Ok(line) = serde_json::to_string(rec) {
+        let _ = append_jsonl_default(path, &line);
     }
 }
 

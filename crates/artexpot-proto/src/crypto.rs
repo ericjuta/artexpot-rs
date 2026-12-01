@@ -4,18 +4,40 @@
 //! - Handshake & session key derivation (`k0`, `k1`, `m`, `K`, `sid`, `kc`, `ks`)
 //! - RSA-3072 PKCS#1 v1.5 SHA-256 signing and verification for operator directives
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use num_bigint::BigUint;
 use rand::RngCore;
 use rsa::pkcs1v15::{Signature, SigningKey, VerifyingKey};
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use rsa::signature::{SignatureEncoding, Signer, Verifier};
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{BoxedUint, PrivateKey, PublicKey};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+
+/// Adapter exposing OS randomness (`rand::rngs::OsRng`) to `rsa` 0.10's `rand_core` 0.10 traits.
+struct RsaOsRng;
+
+impl rsa::rand_core::TryRng for RsaOsRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(rand::rngs::OsRng.next_u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(rand::rngs::OsRng.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        rand::rngs::OsRng.fill_bytes(dst);
+        Ok(())
+    }
+}
+
+impl rsa::rand_core::TryCryptoRng for RsaOsRng {}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -257,15 +279,15 @@ pub struct RsaPubJson {
 
 /// Generate an RSA PKCS#1 v1.5 signing keypair (`bits` = 3072 in production, 2048 allowed for fast tests).
 pub fn generate_rsa_keypair(bits: usize) -> Result<(String, RsaPubJson), CryptoError> {
-    let mut rng = rand::thread_rng();
+    let mut rng = RsaOsRng;
     let priv_key =
-        RsaPrivateKey::new(&mut rng, bits).map_err(|e| CryptoError::Rsa(e.to_string()))?;
+        PrivateKey::new(&mut rng, bits).map_err(|e| CryptoError::Rsa(e.to_string()))?;
     let pem = priv_key
         .to_pkcs8_pem(LineEnding::LF)
         .map_err(|e| CryptoError::Rsa(e.to_string()))?
         .to_string();
-    let pub_key = RsaPublicKey::from(&priv_key);
-    let n_bytes = pub_key.n().to_bytes_be();
+    let pub_key = PublicKey::from(&priv_key);
+    let n_bytes = pub_key.n().to_be_bytes_trimmed_vartime();
     let n_hex = hex::encode(&n_bytes);
     let fp = hex::encode(sha256(&[&n_bytes]))[..16].to_string();
     let pub_json = RsaPubJson {
@@ -279,7 +301,7 @@ pub fn generate_rsa_keypair(bits: usize) -> Result<(String, RsaPubJson), CryptoE
 
 /// Sign `payload` using RSA PKCS#1 v1.5 SHA-256.
 pub fn rsa_sign(priv_pem: &str, payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    let priv_key = RsaPrivateKey::from_pkcs8_pem(priv_pem)
+    let priv_key = PrivateKey::from_pkcs8_pem(priv_pem)
         .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
     let signing_key = SigningKey::<Sha256>::new(priv_key);
     let sig = signing_key.sign(payload);
@@ -292,11 +314,18 @@ pub fn rsa_verify(
     payload: &[u8],
     sig_bytes: &[u8],
 ) -> Result<bool, CryptoError> {
-    let n = rsa::BigUint::parse_bytes(pub_json.n.as_bytes(), 16)
-        .ok_or_else(|| CryptoError::InvalidKey("invalid hex modulus".into()))?;
-    let e = rsa::BigUint::from(pub_json.e);
+    let n_bytes = hex::decode(&pub_json.n)
+        .map_err(|_| CryptoError::InvalidKey("invalid hex modulus".into()))?;
+    if n_bytes.is_empty() {
+        return Err(CryptoError::InvalidKey("empty modulus".into()));
+    }
+    let n_bits = u32::try_from(n_bytes.len().saturating_mul(8))
+        .map_err(|_| CryptoError::InvalidKey("modulus too large".into()))?;
+    let n = BoxedUint::from_be_slice(&n_bytes, n_bits)
+        .map_err(|_| CryptoError::InvalidKey("invalid modulus bytes".into()))?;
+    let e = BoxedUint::from(pub_json.e);
     let pub_key =
-        RsaPublicKey::new(n, e).map_err(|err| CryptoError::InvalidKey(err.to_string()))?;
+        PublicKey::new(n, e).map_err(|err| CryptoError::InvalidKey(err.to_string()))?;
     let verifying_key = VerifyingKey::<Sha256>::new(pub_key);
     let sig = match Signature::try_from(sig_bytes) {
         Ok(s) => s,
