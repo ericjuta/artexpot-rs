@@ -170,6 +170,7 @@ dependencies = [
  "hex",
  "hmac",
  "http",
+ "ipnet",
  "libc",
  "percent-encoding",
  "rand",
@@ -180,6 +181,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
 ]
 
 [[package]]

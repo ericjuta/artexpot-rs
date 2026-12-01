@@ -4,10 +4,14 @@
 //! atomically while preserving the previous valid configuration with zero
 //! hot-path panics (governed by `specs/ShieldPolicy.tla::LastKnownGoodConfig`).
 
+use artexpot_proto::state::read_secret_file;
 use artexpot_proto::trace::TraceRecorder;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::fmt;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
@@ -66,7 +70,7 @@ pub enum SinkKind {
     Webhook,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShieldConfig {
     pub mode: ShieldMode,
@@ -78,6 +82,11 @@ pub struct ShieldConfig {
     pub beacon_path: String,
     pub verified_bot_header: Option<String>,
     pub verified_bot_value: String,
+    pub trusted_proxies: Vec<String>,
+    pub edge_secret_file: Option<PathBuf>,
+    #[serde(default, skip_serializing)]
+    pub edge_secret: Option<String>,
+    pub require_edge_auth: bool,
     pub rpm_budget: u32,
     pub max_sessions: usize,
     pub block_ttl_secs: u64,
@@ -86,9 +95,52 @@ pub struct ShieldConfig {
     pub static_corpus_dir: Option<PathBuf>,
     pub sink_kind: SinkKind,
     pub webhook_url: Option<String>,
+    #[serde(default, skip_serializing)]
     pub webhook_secret: Option<String>,
+    pub webhook_secret_file: Option<PathBuf>,
     pub webhook_timeout_ms: u64,
     pub webhook_max_writes_per_min: u32,
+}
+
+impl fmt::Debug for ShieldConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShieldConfig")
+            .field("mode", &self.mode)
+            .field("probe_mode", &self.probe_mode)
+            .field("probe_paths", &self.probe_paths)
+            .field("journey_prefix", &self.journey_prefix)
+            .field("sensor_path", &self.sensor_path)
+            .field("sensor_map_path", &self.sensor_map_path)
+            .field("beacon_path", &self.beacon_path)
+            .field("verified_bot_header", &self.verified_bot_header)
+            .field("verified_bot_value", &self.verified_bot_value)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("edge_secret_file", &self.edge_secret_file)
+            .field(
+                "edge_secret",
+                &self.edge_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("require_edge_auth", &self.require_edge_auth)
+            .field("rpm_budget", &self.rpm_budget)
+            .field("max_sessions", &self.max_sessions)
+            .field("block_ttl_secs", &self.block_ttl_secs)
+            .field("tarpit_delay_ms", &self.tarpit_delay_ms)
+            .field("site_seed", &self.site_seed)
+            .field("static_corpus_dir", &self.static_corpus_dir)
+            .field("sink_kind", &self.sink_kind)
+            .field("webhook_url", &self.webhook_url)
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("webhook_secret_file", &self.webhook_secret_file)
+            .field("webhook_timeout_ms", &self.webhook_timeout_ms)
+            .field(
+                "webhook_max_writes_per_min",
+                &self.webhook_max_writes_per_min,
+            )
+            .finish()
+    }
 }
 
 impl Default for ShieldConfig {
@@ -112,6 +164,10 @@ impl Default for ShieldConfig {
             beacon_path: "/__shield/beacon".to_string(),
             verified_bot_header: Some("x-shield-verified-bot".to_string()),
             verified_bot_value: "1".to_string(),
+            trusted_proxies: vec!["127.0.0.1/32".to_string(), "::1/128".to_string()],
+            edge_secret_file: None,
+            edge_secret: None,
+            require_edge_auth: false,
             rpm_budget: 120,
             max_sessions: 4096,
             block_ttl_secs: 60,
@@ -121,6 +177,7 @@ impl Default for ShieldConfig {
             sink_kind: SinkKind::Local,
             webhook_url: None,
             webhook_secret: None,
+            webhook_secret_file: None,
             webhook_timeout_ms: 500,
             webhook_max_writes_per_min: 30,
         }
@@ -210,21 +267,37 @@ impl ShieldConfig {
             return Err(ConfigError::Validation("site_seed must not be empty".into()));
         }
 
+        for cidr in &self.trusted_proxies {
+            cidr.trim().parse::<IpNet>().map_err(|_| {
+                ConfigError::Validation(format!(
+                    "trusted_proxies entry must be a valid CIDR (e.g. 127.0.0.1/32): {cidr}"
+                ))
+            })?;
+        }
+
         if self.sink_kind == SinkKind::Webhook {
             let url = self.webhook_url.as_deref().unwrap_or("");
-            if !url.starts_with("http://") {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
                 return Err(ConfigError::Validation(
-                    "webhook_url must start with http:// when sink_kind=webhook".into(),
+                    "webhook_url must start with http:// or https:// when sink_kind=webhook"
+                        .into(),
                 ));
             }
-            if self
+            let has_inline = self
                 .webhook_secret
                 .as_deref()
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true)
-            {
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_file = self.webhook_secret_file.is_some();
+            let has_env = std::env::var("ARTEXPOT_SHIELD_WEBHOOK_SECRET")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+                || std::env::var("ARTEXPOT_SHIELD_WEBHOOK_SECRET_FILE")
+                    .ok()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if !has_inline && !has_file && !has_env {
                 return Err(ConfigError::Validation(
-                    "webhook_secret must be non-empty when sink_kind=webhook".into(),
+                    "webhook_secret, webhook_secret_file, or ARTEXPOT_SHIELD_WEBHOOK_SECRET(_FILE) must be set when sink_kind=webhook"
+                        .into(),
                 ));
             }
             if !(100..=5_000).contains(&self.webhook_timeout_ms) {
@@ -239,6 +312,102 @@ impl ShieldConfig {
             }
         }
         Ok(())
+    }
+
+    /// Parse all configured `trusted_proxies` CIDRs.
+    pub fn parsed_trusted_proxies(&self) -> Vec<IpNet> {
+        self.trusted_proxies
+            .iter()
+            .filter_map(|s| s.trim().parse::<IpNet>().ok())
+            .collect()
+    }
+
+    /// Return `true` iff `peer_ip` falls within one of `trusted_proxies`.
+    pub fn is_trusted_proxy(&self, peer_ip: IpAddr) -> bool {
+        self.parsed_trusted_proxies()
+            .iter()
+            .any(|net| net.contains(&peer_ip))
+    }
+
+    /// Resolve the active edge HMAC secret from `edge_secret_file` (`0o600` checked),
+    /// `ARTEXPOT_SHIELD_EDGE_SECRET_FILE`, `ARTEXPOT_SHIELD_EDGE_SECRET`, or inline
+    /// `edge_secret`. Returns `Ok(None)` when no edge secret is configured.
+    pub fn resolve_edge_secret(&self) -> Result<Option<String>, ConfigError> {
+        if let Ok(path) = std::env::var("ARTEXPOT_SHIELD_EDGE_SECRET_FILE")
+            && !path.trim().is_empty()
+        {
+            return read_secret_file(Path::new(path.trim()))
+                .map(Some)
+                .map_err(ConfigError::Io);
+        }
+        if let Ok(val) = std::env::var("ARTEXPOT_SHIELD_EDGE_SECRET")
+            && !val.trim().is_empty()
+        {
+            return Ok(Some(val.trim().to_string()));
+        }
+        if let Some(ref path) = self.edge_secret_file {
+            return read_secret_file(path).map(Some).map_err(ConfigError::Io);
+        }
+        if let Some(ref inline) = self.edge_secret
+            && !inline.trim().is_empty()
+        {
+            return Ok(Some(inline.trim().to_string()));
+        }
+        Ok(None)
+    }
+
+    /// Resolve the webhook HMAC secret from `ARTEXPOT_SHIELD_WEBHOOK_SECRET_FILE`
+    /// (`0o600` checked), `ARTEXPOT_SHIELD_WEBHOOK_SECRET`, `webhook_secret_file`
+    /// (`0o600` checked), or inline `webhook_secret`.
+    pub fn resolve_webhook_secret(&self) -> Result<Option<String>, ConfigError> {
+        if let Ok(path) = std::env::var("ARTEXPOT_SHIELD_WEBHOOK_SECRET_FILE")
+            && !path.trim().is_empty()
+        {
+            return read_secret_file(Path::new(path.trim()))
+                .map(Some)
+                .map_err(ConfigError::Io);
+        }
+        if let Ok(val) = std::env::var("ARTEXPOT_SHIELD_WEBHOOK_SECRET")
+            && !val.trim().is_empty()
+        {
+            return Ok(Some(val.trim().to_string()));
+        }
+        if let Some(ref path) = self.webhook_secret_file {
+            return read_secret_file(path).map(Some).map_err(ConfigError::Io);
+        }
+        if let Some(ref inline) = self.webhook_secret
+            && !inline.trim().is_empty()
+        {
+            return Ok(Some(inline.trim().to_string()));
+        }
+        Ok(None)
+    }
+
+    /// Apply process-level environment overrides (`ARTEXPOT_SHIELD_TRUSTED_PROXIES`,
+    /// `ARTEXPOT_SHIELD_REQUIRE_EDGE_AUTH`, and `edge_secret_file`/`ARTEXPOT_SHIELD_EDGE_SECRET`)
+    /// and re-validate.
+    pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
+        if let Ok(raw) = std::env::var("ARTEXPOT_SHIELD_TRUSTED_PROXIES")
+            && !raw.trim().is_empty()
+        {
+            self.trusted_proxies = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Ok(raw) = std::env::var("ARTEXPOT_SHIELD_REQUIRE_EDGE_AUTH") {
+            let v = raw.trim().to_ascii_lowercase();
+            if v == "true" || v == "1" {
+                self.require_edge_auth = true;
+            } else if v == "false" || v == "0" {
+                self.require_edge_auth = false;
+            }
+        }
+        if let Some(secret) = self.resolve_edge_secret()? {
+            self.edge_secret = Some(secret);
+        }
+        self.validate()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConfigError> {
@@ -320,7 +489,21 @@ impl ConfigManager {
     /// Atomically validate and swap a new configuration. On any parse, size,
     /// or validation error, the previous valid config remains untouched.
     pub fn reload_from_bytes(&self, bytes: &[u8]) -> Result<u64, ConfigError> {
-        match ShieldConfig::from_bytes(bytes) {
+        self.reload_from_bytes_with(bytes, |_| Ok(()))
+    }
+
+    /// Like `reload_from_bytes`, applying `transform` (e.g. preserving persisted
+    /// `policy.json` mode and re-applying environment overrides) before swapping.
+    pub fn reload_from_bytes_with<F>(&self, bytes: &[u8], transform: F) -> Result<u64, ConfigError>
+    where
+        F: FnOnce(&mut ShieldConfig) -> Result<(), ConfigError>,
+    {
+        let parsed = ShieldConfig::from_bytes(bytes).and_then(|mut cfg| {
+            transform(&mut cfg)?;
+            cfg.validate()?;
+            Ok(cfg)
+        });
+        match parsed {
             Ok(valid) => {
                 let mut guard = self.inner.write().expect("config lock poisoned");
                 guard.0 = valid;
@@ -356,6 +539,13 @@ impl ConfigManager {
     }
 
     pub fn reload_from_file(&self, path: &Path) -> Result<u64, ConfigError> {
+        self.reload_from_file_with(path, |_| Ok(()))
+    }
+
+    pub fn reload_from_file_with<F>(&self, path: &Path, transform: F) -> Result<u64, ConfigError>
+    where
+        F: FnOnce(&mut ShieldConfig) -> Result<(), ConfigError>,
+    {
         let meta = match fs::metadata(path) {
             Ok(m) => m,
             Err(e) => {
@@ -387,8 +577,24 @@ impl ConfigManager {
             }
             return Err(ConfigError::Oversized(meta.len() as usize));
         }
-        let bytes = fs::read(path)?;
-        self.reload_from_bytes(&bytes)
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                let (_cfg, cfg_gen) = self.current();
+                if let Some(ref tr) = self.trace {
+                    tr.record_action(
+                        "ReloadBadConfig",
+                        json!({
+                            "configValid": true,
+                            "configGen": cfg_gen,
+                            "configPanicked": false,
+                        }),
+                    );
+                }
+                return Err(ConfigError::Io(e));
+            }
+        };
+        self.reload_from_bytes_with(&bytes, transform)
     }
 }
 
