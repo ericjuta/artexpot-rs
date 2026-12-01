@@ -58,10 +58,10 @@ Switch Shield into `enforce` mode:
 docker compose --profile operator run --rm artexpot-ctl shield mode enforce
 ```
 
-Send a probe for `/.env` with a simulated client IP header (`203.0.113.42`) from your trusted loopback proxy:
+Send a probe for `/.env` directly to `artexpot-shield` on port `18070` so both `artexpot-shield` and `artexpot-s3` observe the same local peer IP:
 
 ```sh
-curl -i -H "X-Forwarded-For: 203.0.113.42" http://127.0.0.1:18070/.env
+curl -i http://127.0.0.1:18070/.env
 ```
 
 This time Shield returns `200 OK` with `x-shield-decision: decoy-200` and a synthetic `.env` body containing an `AWS_ACCESS_KEY_ID` starting with `AKIA`.
@@ -76,7 +76,15 @@ curl -i \
   http://127.0.0.1:18090/backups/2026/manifest.txt
 ```
 
-`artexpot-s3` verifies the minted key and sends a signed internal notification to `artexpot-shield` on port `18071`. Inspect Shield status and recent activity to see the recorded escalation and bounded block:
+`artexpot-s3` verifies the minted key and sends a signed internal notification to `artexpot-shield` on port `18071`. Confirm the `ext_authz` check endpoint now blocks the escalated peer:
+
+```sh
+curl -i http://127.0.0.1:18070/internal/shield/check
+```
+
+You will receive `403 Forbidden` with `x-shield-decision: block`.
+
+Inspect Shield status and recent activity to see the recorded escalation and bounded block:
 
 ```sh
 docker compose --profile operator run --rm artexpot-ctl shield status
@@ -85,9 +93,10 @@ docker compose --profile operator run --rm artexpot-ctl shield activity --limit 
 
 You will see `active_block_count` rise to `1` and an S3 canary escalation event in the activity log.
 
-Return Shield to `observe` mode:
+Clear the active local block and return Shield to observe mode:
 
 ```sh
+docker compose --profile operator run --rm artexpot-ctl shield mode off
 docker compose --profile operator run --rm artexpot-ctl shield mode observe
 ```
 
