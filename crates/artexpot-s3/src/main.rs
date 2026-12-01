@@ -18,6 +18,8 @@ struct Args {
     root: PathBuf,
     #[arg(long)]
     creds_json: PathBuf,
+    #[arg(long, default_value = "/state/s3_access.jsonl")]
+    log: PathBuf,
 }
 
 #[tokio::main]
@@ -29,10 +31,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         root: args.root,
         creds,
         mtime_secs: DEFAULT_MTIME_SECS,
+        log_path: Some(args.log),
     });
     let app = router(cfg);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     println!("artexpot-s3 listening on {}", listener.local_addr()?);
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

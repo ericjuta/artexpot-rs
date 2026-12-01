@@ -8,7 +8,7 @@
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, Utc};
@@ -16,10 +16,15 @@ use md5::{Digest, Md5};
 use percent_encoding::percent_decode_str;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+static ACCESS_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// Default decoy mtime (2026-11-26T02:10:00Z, matching upstream `s3mini.py`).
 pub const DEFAULT_MTIME_SECS: i64 = 1_795_659_000;
@@ -36,6 +41,7 @@ pub struct S3Config {
     pub root: PathBuf,
     pub creds: HashMap<String, S3Credential>,
     pub mtime_secs: i64,
+    pub log_path: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -191,6 +197,9 @@ fn s3_error(
 }
 
 fn walk_bucket_files(base: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(canon_base) = fs::canonicalize(base) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     let mut stack = vec![base.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -198,10 +207,23 @@ fn walk_bucket_files(base: &Path) -> Vec<(String, PathBuf)> {
             continue;
         };
         for entry in rd.flatten() {
+            // Inspect entry file_type without following symlinks (prevents symlink escape and cycles)
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            let Ok(canon_p) = fs::canonicalize(&p) else {
+                continue;
+            };
+            if !canon_p.starts_with(&canon_base) {
+                continue;
+            }
+            if ft.is_dir() {
                 stack.push(p);
-            } else if p.is_file()
+            } else if ft.is_file()
                 && let Ok(rel) = p.strip_prefix(base)
             {
                 let rel_str = rel
@@ -434,6 +456,18 @@ pub fn handle_s3(
         );
     };
     let candidate = bucket_dir.join(&key);
+    if fs::symlink_metadata(&candidate)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return s3_error(
+            "NoSuchKey",
+            StatusCode::NOT_FOUND,
+            "The specified key does not exist.",
+            &format!("/{bucket}/{key}"),
+            src,
+        );
+    }
     let Ok(canon_file) = fs::canonicalize(&candidate) else {
         return s3_error(
             "NoSuchKey",
@@ -462,11 +496,13 @@ pub fn handle_s3(
             src,
         );
     };
+    let content_len = data.len();
     let etag = format!("\"{}\"", hex::encode(Md5::digest(&data)));
     let mut hdrs = base_headers();
     hdrs.push(("ETag", etag));
     hdrs.push(("Last-Modified", rfc2822_time(cfg.mtime_secs)));
     hdrs.push(("Accept-Ranges", "bytes".to_string()));
+    hdrs.push(("Content-Length", content_len.to_string()));
     let body = if method == Method::HEAD {
         Vec::new()
     } else {
@@ -481,6 +517,20 @@ pub fn handle_s3(
     }
 }
 
+fn append_access_log(path: &Path, rec: &serde_json::Value) {
+    let Ok(_guard) = ACCESS_LOG_LOCK.lock() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+        && let Ok(line) = serde_json::to_string(rec)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 pub fn router(cfg: Arc<S3Config>) -> Router {
     Router::new().fallback(handle_axum).with_state(cfg)
 }
@@ -489,6 +539,21 @@ async fn handle_axum(State(cfg): State<Arc<S3Config>>, req: Request<Body>) -> Re
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();
+    let peer_src = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let full_path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| uri.path().to_string());
+
     let reply = handle_s3(
         &cfg,
         &method,
@@ -496,6 +561,20 @@ async fn handle_axum(State(cfg): State<Arc<S3Config>>, req: Request<Body>) -> Re
         uri.query().unwrap_or(""),
         &headers,
     );
+
+    if let Some(ref log_path) = cfg.log_path {
+        let rec = json!({
+            "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "src": peer_src,
+            "method": method.as_str(),
+            "path": full_path,
+            "status": reply.status.as_u16(),
+            "cred_src": reply.cred_src,
+            "ua": ua,
+        });
+        append_access_log(log_path, &rec);
+    }
+
     let mut builder = Response::builder()
         .status(reply.status)
         .header("Content-Type", reply.content_type);
@@ -512,7 +591,19 @@ async fn handle_axum(State(cfg): State<Arc<S3Config>>, req: Request<Body>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
     use tempfile::tempdir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn http_roundtrip(addr: SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
 
     #[test]
     fn s3_list_get_and_traversal_defense() {
@@ -521,6 +612,13 @@ mod tests {
         fs::create_dir_all(root.join("backups/2026")).unwrap();
         fs::write(root.join("backups/2026/manifest.txt"), b"decoy-manifest").unwrap();
         fs::write(tmp.path().join("secret.txt"), b"outside-root").unwrap();
+        // Symlink escape and symlink directory cycle inside bucket
+        symlink(
+            tmp.path().join("secret.txt"),
+            root.join("backups/escape.txt"),
+        )
+        .unwrap();
+        symlink(root.join("backups"), root.join("backups/loop")).unwrap();
 
         let mut creds = HashMap::new();
         creds.insert(
@@ -534,6 +632,7 @@ mod tests {
             root,
             creds,
             mtime_secs: DEFAULT_MTIME_SECS,
+            log_path: None,
         };
 
         let mut hdrs = HeaderMap::new();
@@ -550,7 +649,7 @@ mod tests {
         assert_eq!(r.cred_src.as_deref(), Some("decoy-backup-key"));
         assert!(String::from_utf8_lossy(&r.body).contains("<Name>backups</Name>"));
 
-        // ListObjectsV2 with delimiter
+        // ListObjectsV2 with delimiter — symlinks and symlink loops must be skipped
         let r = handle_s3(
             &cfg,
             &Method::GET,
@@ -562,19 +661,160 @@ mod tests {
         let xml = String::from_utf8_lossy(&r.body);
         assert!(xml.contains("<Prefix>2026/</Prefix>"));
         assert!(xml.contains("<KeyCount>1</KeyCount>"));
+        assert!(!xml.contains("escape.txt"));
+        assert!(!xml.contains("loop"));
 
         // GET object
         let r = handle_s3(&cfg, &Method::GET, "/backups/2026/manifest.txt", "", &hdrs);
         assert_eq!(r.status, StatusCode::OK);
         assert_eq!(r.body, b"decoy-manifest");
 
-        // Path traversal attempt must return 404 NoSuchKey
+        // HEAD object must report real non-zero Content-Length and empty body
+        let r = handle_s3(&cfg, &Method::HEAD, "/backups/2026/manifest.txt", "", &hdrs);
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(r.body.is_empty());
+        assert!(
+            r.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-length") && v == "14")
+        );
+
+        // Path traversal and symlink escape attempts must return 404 NoSuchKey
         let r = handle_s3(&cfg, &Method::GET, "/backups/../../secret.txt", "", &hdrs);
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert!(String::from_utf8_lossy(&r.body).contains("NoSuchKey"));
+
+        let r = handle_s3(&cfg, &Method::GET, "/backups/escape.txt", "", &hdrs);
         assert_eq!(r.status, StatusCode::NOT_FOUND);
         assert!(String::from_utf8_lossy(&r.body).contains("NoSuchKey"));
 
         // Write method must be denied
         let r = handle_s3(&cfg, &Method::PUT, "/backups/new.txt", "", &hdrs);
         assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn live_s3_loopback_http_and_access_log() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("buckets");
+        let log_path = tmp.path().join("state/s3_access.jsonl");
+        fs::create_dir_all(root.join("backups/2026")).unwrap();
+        fs::write(root.join("backups/2026/manifest.txt"), b"decoy-manifest").unwrap();
+        fs::write(tmp.path().join("secret.txt"), b"outside-root").unwrap();
+        symlink(
+            tmp.path().join("secret.txt"),
+            root.join("backups/escape.txt"),
+        )
+        .unwrap();
+        symlink(root.join("backups"), root.join("backups/loop")).unwrap();
+
+        let mut creds = HashMap::new();
+        creds.insert(
+            "AKIAEXAMPLE123".to_string(),
+            S3Credential {
+                buckets: vec!["backups".to_string()],
+                src: Some("decoy-backup-key".to_string()),
+            },
+        );
+        let cfg = Arc::new(S3Config {
+            root,
+            creds,
+            mtime_secs: DEFAULT_MTIME_SECS,
+            log_path: Some(log_path.clone()),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(cfg);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let auth = "Authorization: AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE123/20261201/us-east-1/s3/aws4_request\r\nUser-Agent: s3-probe-test\r\nConnection: close\r\n\r\n";
+
+        // 1. ListBuckets
+        let resp = http_roundtrip(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: localhost\r\n{auth}"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("<Name>backups</Name>"));
+
+        // 2. ListObjectsV2 (excludes symlinks & loops)
+        let resp = http_roundtrip(
+            addr,
+            &format!("GET /backups?list-type=2 HTTP/1.1\r\nHost: localhost\r\n{auth}"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("<Key>2026/manifest.txt</Key>"));
+        assert!(!resp.contains("escape.txt"));
+        assert!(!resp.contains("loop"));
+
+        // 3. GET object
+        let resp = http_roundtrip(
+            addr,
+            &format!("GET /backups/2026/manifest.txt HTTP/1.1\r\nHost: localhost\r\n{auth}"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.ends_with("\r\n\r\ndecoy-manifest"));
+
+        // 4. HEAD object — real non-zero Content-Length on wire and empty body
+        let resp = http_roundtrip(
+            addr,
+            &format!("HEAD /backups/2026/manifest.txt HTTP/1.1\r\nHost: localhost\r\n{auth}"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        let (head_part, body_part) = resp.split_once("\r\n\r\n").unwrap();
+        assert!(body_part.is_empty(), "HEAD response body must be empty");
+        assert!(
+            head_part
+                .to_ascii_lowercase()
+                .contains("content-length: 14"),
+            "HEAD must send real Content-Length: 14, got:\n{head_part}"
+        );
+
+        // 5. Path traversal 404
+        let resp = http_roundtrip(
+            addr,
+            &format!("GET /backups/../../secret.txt HTTP/1.1\r\nHost: localhost\r\n{auth}"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found"));
+
+        // 6. Symlink escape 404
+        let resp = http_roundtrip(
+            addr,
+            &format!("GET /backups/escape.txt HTTP/1.1\r\nHost: localhost\r\n{auth}"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found"));
+
+        srv.abort();
+
+        // Verify JSONL access log recorded all 6 requests with peer src, cred_src, ua, status
+        let entries: Vec<serde_json::Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 6);
+        for e in &entries {
+            assert_eq!(e["src"].as_str(), Some("127.0.0.1"));
+            assert_eq!(e["cred_src"].as_str(), Some("decoy-backup-key"));
+            assert_eq!(e["ua"].as_str(), Some("s3-probe-test"));
+            assert!(e["ts"].as_str().unwrap().ends_with('Z'));
+        }
+        assert_eq!(entries[3]["method"].as_str(), Some("HEAD"));
+        assert_eq!(entries[3]["status"].as_u64(), Some(200));
+        assert_eq!(entries[4]["status"].as_u64(), Some(404));
+        assert_eq!(entries[5]["status"].as_u64(), Some(404));
     }
 }
