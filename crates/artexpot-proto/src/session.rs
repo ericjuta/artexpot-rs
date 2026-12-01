@@ -210,7 +210,7 @@ impl SessionEngine {
         guard.seen_a.insert(h_a.clone());
         let _ = self.store.append_seen_a(&h_a);
 
-        if (now - hello.ts).abs() > HELLO_WINDOW_SECS {
+        if !hello.ts.is_finite() || (now - hello.ts).abs() > HELLO_WINDOW_SECS {
             let _ = self.store.append_event(
                 "hs_refused",
                 false,

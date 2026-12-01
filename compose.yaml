@@ -40,6 +40,8 @@ services:
       - --listen=0.0.0.0:18080
       - --log=/state/callbacks.jsonl
       - --v2-dir=/state/c2/v2
+    environment:
+      ARTEXPOT_MAX_LOG_BYTES: ${ARTEXPOT_MAX_LOG_BYTES:-10485760}
     depends_on:
       artexpot-init:
         condition: service_completed_successfully
@@ -80,21 +82,27 @@ services:
       target: artexpot-shield
     command:
       - --listen=0.0.0.0:18070
+      - --internal-listen=0.0.0.0:18071
       - --state-dir=/var/lib/artexpot-shield
       - --config=/var/lib/artexpot-shield/shield.json
       - --canary-key-file=/run/artexpot-canary/s3_canary.key
+    environment:
+      ARTEXPOT_SHIELD_TRUSTED_PROXIES: ${ARTEXPOT_SHIELD_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12}
+      ARTEXPOT_SHIELD_INTERNAL_TOKEN: ${ARTEXPOT_SHIELD_INTERNAL_TOKEN:-}
+      ARTEXPOT_MAX_LOG_BYTES: ${ARTEXPOT_MAX_LOG_BYTES:-10485760}
     depends_on:
       artexpot-shield-init:
         condition: service_completed_successfully
     ports:
+      # Edge/ext_authz listener only; internal/admin port 18071 stays strictly on artexpot-net.
       - "${ARTEXPOT_BIND_IP:-127.0.0.1}:${ARTEXPOT_SHIELD_PORT:-18070}:18070"
     volumes:
       # Compartmented: artexpot-shield NEVER mounts artexpot-state (server RSA/DH keys).
       - artexpot-shield-state:/var/lib/artexpot-shield
       - artexpot-shield-canary:/run/artexpot-canary
     healthcheck:
-      # Check kernel TCP_LISTEN table for port 18070 (0x4696) without generating Shield activity logs.
-      test: ["CMD-SHELL", "grep -qsiE ':4696 [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6"]
+      # Check kernel TCP_LISTEN table for both edge port 18070 (0x4696) and internal port 18071 (0x4697).
+      test: ["CMD-SHELL", "grep -qsiE ':4696 [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6 && grep -qsiE ':4697 [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6"]
       interval: 15s
       timeout: 3s
       retries: 3
@@ -113,6 +121,9 @@ services:
       - --creds-json=/decoy/creds.json
       - --log=/var/log/artexpot-s3/s3_access.jsonl
       - --shield-canary-key-file=/run/artexpot-canary/s3_canary.key
+      - --shield-notify-url=${ARTEXPOT_S3_SHIELD_NOTIFY_URL:-http://artexpot-shield:18071/internal/shield/s3-canary-hit}
+    environment:
+      ARTEXPOT_MAX_LOG_BYTES: ${ARTEXPOT_MAX_LOG_BYTES:-10485760}
     depends_on:
       artexpot-shield-init:
         condition: service_completed_successfully
@@ -144,6 +155,8 @@ services:
       - --log-dir=/var/log/artexpot-listener
       - --probe-hold-secs=${ARTEXPOT_PROBE_HOLD_SECS:-30}
       - --passive-linger-secs=${ARTEXPOT_PASSIVE_LINGER_SECS:-30}
+    environment:
+      ARTEXPOT_MAX_LOG_BYTES: ${ARTEXPOT_MAX_LOG_BYTES:-10485760}
     ports:
       - "${ARTEXPOT_BIND_IP:-127.0.0.1}:${ARTEXPOT_LISTENER_PORT:-62311}:62311"
     volumes:

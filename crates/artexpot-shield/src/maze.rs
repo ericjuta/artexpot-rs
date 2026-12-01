@@ -7,7 +7,7 @@
 
 use crate::canary::mint_s3_canary_credentials;
 use crate::config::ShieldConfig;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::fs;
 use std::path::Path;

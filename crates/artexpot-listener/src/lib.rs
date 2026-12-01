@@ -11,10 +11,13 @@
 //! - Strictly passive: no shell commands are ever transmitted to connecting peers.
 
 use artexpot_proto::crypto::{ct_eq, hmac_sha256, sha256};
+use artexpot_proto::state::{
+    FileLock, append_jsonl_default, format_utc_compact_now, format_utc_rfc3339_now,
+};
 use artexpot_proto::trace::TraceRecorder;
-use chrono::Utc;
 use ipnet::IpNet;
 use rand::RngCore;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -23,6 +26,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -31,11 +35,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+static REPLAY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub const HELLO_LEN: usize = 57;
 pub const HELLO_HEADER_LEN: usize = 25; // 8-byte ts + 16-byte nonce + 1-byte origin
 pub const HELLO_WINDOW_SECS: i64 = 120;
 pub const DEFAULT_PROBE_HOLD_SECS: u64 = 20;
 pub const MAX_TRANSCRIPT_BYTES: usize = 4 << 20;
+pub const DEFAULT_REPLAY_COMPACT_THRESHOLD: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum ListenerError {
@@ -55,7 +62,7 @@ pub fn now_secs() -> i64 {
 }
 
 fn now_iso() -> String {
-    Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    format_utc_rfc3339_now()
 }
 
 /// Build a valid 57-byte authenticated hello packet (`ts(8) || nonce(16) || origin(1) || hmac(32)`).
@@ -69,11 +76,18 @@ pub fn build_hello(link_key: &[u8], ts: i64, nonce: [u8; 16], origin: u8) -> [u8
     out
 }
 
-/// Durable replay cache for 57-byte hellos (`PersistSeenHellos = TRUE`).
+struct ReplayState {
+    seen: HashMap<String, i64>,
+    disk_lines: usize,
+}
+
+/// Durable replay cache for 57-byte hellos (`PersistSeenHellos = TRUE`) with
+/// flock-guarded compaction of expired entries.
 pub struct ReplayCache {
     path: PathBuf,
     window_secs: i64,
-    seen: Mutex<HashMap<String, i64>>,
+    compact_threshold: usize,
+    state: Mutex<ReplayState>,
     trace: Option<Arc<TraceRecorder>>,
 }
 
@@ -92,18 +106,62 @@ impl ReplayCache {
         Self::load_inner(path, window_secs, Some(trace))
     }
 
+    fn lock_path_for(path: &Path) -> PathBuf {
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("seen_hellos.log");
+        path.with_file_name(format!(".{fname}.lock"))
+    }
+
+    fn rewrite_compacted(path: &Path, seen: &HashMap<String, i64>) -> io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = REPLAY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("seen_hellos.log");
+        let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+        {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            let mut entries: Vec<(&String, &i64)> = seen.iter().collect();
+            entries.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+            for (k, exp) in entries {
+                writeln!(f, "{k} {exp}")?;
+            }
+            f.sync_all()?;
+        }
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
     fn load_inner(
         path: PathBuf,
         window_secs: i64,
         trace: Option<Arc<TraceRecorder>>,
     ) -> io::Result<Self> {
         let mut seen = HashMap::new();
+        let mut disk_lines = 0usize;
         let now = now_secs();
+        let _flock = FileLock::acquire(&Self::lock_path_for(&path))?;
         let existed = path.exists();
         if existed {
             let f = File::open(&path)?;
             for line in BufReader::new(f).lines() {
                 let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                disk_lines += 1;
                 let mut parts = line.split_whitespace();
                 if let (Some(key), Some(exp_str)) = (parts.next(), parts.next())
                     && let Ok(exp) = exp_str.parse::<i64>()
@@ -111,6 +169,10 @@ impl ReplayCache {
                 {
                     seen.insert(key.to_string(), exp);
                 }
+            }
+            if disk_lines > seen.len() {
+                let _ = Self::rewrite_compacted(&path, &seen);
+                disk_lines = seen.len();
             }
             if let Some(ref tr) = trace {
                 tr.record_action(
@@ -125,7 +187,8 @@ impl ReplayCache {
         Ok(Self {
             path,
             window_secs,
-            seen: Mutex::new(seen),
+            compact_threshold: DEFAULT_REPLAY_COMPACT_THRESHOLD,
+            state: Mutex::new(ReplayState { seen, disk_lines }),
             trace,
         })
     }
@@ -133,6 +196,26 @@ impl ReplayCache {
     pub fn with_trace(mut self, trace: Arc<TraceRecorder>) -> Self {
         self.trace = Some(trace);
         self
+    }
+
+    /// Override the disk line threshold that triggers automatic flock-guarded compaction.
+    pub fn with_compact_threshold(mut self, threshold: usize) -> Self {
+        self.compact_threshold = threshold.max(1);
+        self
+    }
+
+    /// Explicitly prune expired entries (`exp < now`) and rewrite `seen_hellos.log`
+    /// atomically under `FileLock`. Returns the number of active entries retained.
+    pub fn compact(&self, now: i64) -> io::Result<usize> {
+        let _flock = FileLock::acquire(&Self::lock_path_for(&self.path))?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("replay cache lock poisoned"))?;
+        guard.seen.retain(|_, exp| *exp >= now);
+        Self::rewrite_compacted(&self.path, &guard.seen)?;
+        guard.disk_lines = guard.seen.len();
+        Ok(guard.seen.len())
     }
 
     /// Validate a 57-byte hello at timestamp `now`. On success, durably persists the
@@ -154,7 +237,7 @@ impl ReplayCache {
             return Err("bad hello");
         }
         let ts = u64::from_be_bytes(hello[..8].try_into().unwrap()) as i64;
-        if (now - ts).abs() > self.window_secs {
+        if now.abs_diff(ts) > u64::try_from(self.window_secs).unwrap_or(0) {
             return Err("expired hello");
         }
 
@@ -162,23 +245,34 @@ impl ReplayCache {
         let key_hex = hex::encode(sha256(&[&hello[..HELLO_HEADER_LEN]]));
         let expiry = now + 2 * self.window_secs + 5;
 
-        let mut guard = self.seen.lock().map_err(|_| "lock poisoned")?;
-        guard.retain(|_, exp| *exp >= now);
-        if guard.contains_key(&key_hex) {
+        let _flock = FileLock::acquire(&Self::lock_path_for(&self.path))
+            .map_err(|_| "replay lock failed")?;
+        let mut guard = self.state.lock().map_err(|_| "lock poisoned")?;
+        guard.seen.retain(|_, exp| *exp >= now);
+        if guard.seen.contains_key(&key_hex) {
             return Err("replayed hello");
         }
-        guard.insert(key_hex.clone(), expiry);
+        guard.seen.insert(key_hex.clone(), expiry);
 
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&self.path)
         {
             let _ = writeln!(f, "{key_hex} {expiry}");
             let _ = f.sync_all();
+            guard.disk_lines += 1;
+        }
+        if guard.disk_lines >= self.compact_threshold
+            && Self::rewrite_compacted(&self.path, &guard.seen).is_ok()
+        {
+            guard.disk_lines = guard.seen.len();
         }
         if let Some(ref tr) = self.trace {
             tr.record_action(
@@ -390,14 +484,12 @@ pub fn generate_self_signed_tls(dir: &Path) -> Result<(PathBuf, PathBuf, String)
 
 pub fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor, ListenerError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cert_file = File::open(cert_path)?;
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| ListenerError::Tls(e.to_string()))?
         .collect::<Result<_, _>>()
         .map_err(|e| ListenerError::Tls(e.to_string()))?;
-    let key_file = File::open(key_path)?;
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_file))
-        .map_err(|e| ListenerError::Tls(e.to_string()))?
-        .ok_or_else(|| ListenerError::Tls("no private key in PEM".into()))?;
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| ListenerError::Tls(e.to_string()))?;
     let cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -416,7 +508,6 @@ pub struct ListenerConfig {
 
 impl ListenerConfig {
     pub fn append_index(&self, rec: Value) {
-        let _ = fs::create_dir_all(&self.log_dir);
         let p = self.log_dir.join("sessions.jsonl");
         let mut obj = serde_json::Map::new();
         obj.insert("ts".into(), json!(now_iso()));
@@ -425,10 +516,8 @@ impl ListenerConfig {
                 obj.insert(k, v);
             }
         }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p)
-            && let Ok(line) = serde_json::to_string(&Value::Object(obj))
-        {
-            let _ = writeln!(f, "{line}");
+        if let Ok(line) = serde_json::to_string(&Value::Object(obj)) {
+            let _ = append_jsonl_default(&p, &line);
         }
     }
 
@@ -472,7 +561,7 @@ fn new_session_id() -> String {
     rand::thread_rng().fill_bytes(&mut rnd);
     format!(
         "{}-{}",
-        Utc::now().format("%Y%m%d-%H%M%S"),
+        format_utc_compact_now(),
         hex::encode(rnd)
     )
 }
@@ -692,10 +781,10 @@ mod tests {
 
         // Build TLS client trusting the generated self-signed certificate for "localhost"
         let mut roots = rustls::RootCertStore::empty();
-        let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut BufReader::new(File::open(&cert_path).unwrap()))
-                .collect::<Result<_, _>>()
-                .unwrap();
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cert_path)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
         for c in certs {
             roots.add(c).unwrap();
         }
@@ -847,5 +936,80 @@ mod tests {
                 && v["origin"].as_str() == Some("build-backend")),
             "valid hello outside allowlist must log state=seen"
         );
+    }
+
+    #[test]
+    fn replay_cache_compaction_prunes_expired_and_preserves_active_defense() {
+        let tmp = tempfile::tempdir().unwrap();
+        let replay_path = tmp.path().join("seen_hellos.log");
+        let key = [0x33u8; 32];
+        let now = now_secs();
+
+        // Seed stale expired lines directly on disk alongside a live hello
+        fs::write(
+            &replay_path,
+            format!(
+                "deadbeef01 {}\ndeadbeef02 {}\n",
+                now - 500,
+                now - 10
+            ),
+        )
+        .unwrap();
+
+        let cache = ReplayCache::load(replay_path.clone(), HELLO_WINDOW_SECS)
+            .unwrap()
+            .with_compact_threshold(2);
+
+        // Load should have compacted the expired entries away
+        assert_eq!(fs::read_to_string(&replay_path).unwrap().lines().count(), 0);
+
+        let h_old = build_hello(&key, now - 60, [1u8; 16], 1);
+        let h_live = build_hello(&key, now, [2u8; 16], 1);
+        assert_eq!(cache.verify_and_record(&key, &h_old, now - 60).unwrap(), 1);
+        // At `now`, h_old's expiry is `(now - 60) + 2*120 + 5 = now + 185` (still live!)
+        assert_eq!(cache.verify_and_record(&key, &h_live, now).unwrap(), 1);
+
+        // Both must be rejected on replay even after threshold compaction
+        assert_eq!(
+            cache.verify_and_record(&key, &h_old, now).unwrap_err(),
+            "replayed hello"
+        );
+        assert_eq!(
+            cache.verify_and_record(&key, &h_live, now).unwrap_err(),
+            "replayed hello"
+        );
+
+        // Advance time past h_old's expiry (`now + 200`), keeping h_live active (`now + 245`)
+        let retained = cache.compact(now + 200).unwrap();
+        assert_eq!(retained, 1);
+        assert_eq!(fs::read_to_string(&replay_path).unwrap().lines().count(), 1);
+
+        // Reload after restart and verify h_live is still rejected on replay
+        let reloaded = ReplayCache::load(replay_path, HELLO_WINDOW_SECS).unwrap();
+        assert_eq!(
+            reloaded.verify_and_record(&key, &h_live, now + 50).unwrap_err(),
+            "replayed hello"
+        );
+    }
+
+    #[test]
+    fn replay_cache_rejects_extreme_i64_timestamps_without_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let replay_path = tmp.path().join("seen_hellos_extreme.log");
+        let cache = ReplayCache::load(replay_path, HELLO_WINDOW_SECS).unwrap();
+        let key = [0x44u8; 32];
+        let now = 1_764_547_200i64;
+
+        for (i, extreme) in [i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX - 1]
+            .into_iter()
+            .enumerate()
+        {
+            let hello = build_hello(&key, extreme, [i as u8 + 1; 16], 1);
+            assert_eq!(
+                cache.verify_and_record(&key, &hello, now).unwrap_err(),
+                "expired hello",
+                "listener replay cache must reject extreme timestamp {extreme} without overflow"
+            );
+        }
     }
 }

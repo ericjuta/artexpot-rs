@@ -23,6 +23,9 @@ struct Args {
     /// Optional 32-byte shared HMAC canary key file from artexpot-shield (read-only).
     #[arg(long, env = "ARTEXPOT_S3_SHIELD_CANARY_KEY_FILE")]
     shield_canary_key_file: Option<PathBuf>,
+    /// Optional internal artexpot-shield escalation URL for verified shield_hmac hits.
+    #[arg(long, env = "ARTEXPOT_S3_SHIELD_NOTIFY_URL")]
+    shield_notify_url: Option<String>,
 }
 
 #[tokio::main]
@@ -40,6 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mtime_secs: DEFAULT_MTIME_SECS,
         log_path: Some(args.log),
         shield_canary_key,
+        shield_notify_url: args.shield_notify_url.filter(|u| !u.trim().is_empty()),
     });
     let app = router(cfg);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;

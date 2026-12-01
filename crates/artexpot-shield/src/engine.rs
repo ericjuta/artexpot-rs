@@ -11,13 +11,17 @@ use crate::maze::DecoyMaze;
 use crate::sensor::SensorAssets;
 use crate::sink::{BlockCoordinator, SinkError};
 use crate::store::{BudgetDecision, DecoySessionStore, ShieldEvent, SourceTrapState, now_secs};
+use artexpot_proto::state::format_utc_rfc3339_now;
 use artexpot_proto::trace::TraceRecorder;
-use chrono::Utc;
 use http::{HeaderMap, Method, StatusCode};
 use rand::RngCore;
 use serde_json::json;
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+use subtle::ConstantTimeEq;
 
 #[derive(Debug, Clone)]
 pub struct ShieldReply {
@@ -31,13 +35,151 @@ pub struct ShieldReply {
     pub pass_real: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
+pub struct ShieldMetrics {
+    pub req_pass_real: AtomicU64,
+    pub req_watch_sensor: AtomicU64,
+    pub req_watch_beacon: AtomicU64,
+    pub req_observe_404: AtomicU64,
+    pub req_decoy_200: AtomicU64,
+    pub req_throttled_429: AtomicU64,
+    pub req_blocked_403: AtomicU64,
+    pub req_ext_authz_allow: AtomicU64,
+    pub req_ext_authz_block: AtomicU64,
+    pub config_reloads_ok: AtomicU64,
+    pub config_reloads_rejected: AtomicU64,
+    pub s3_canary_escalations: AtomicU64,
+    pub edge_auth_rejected: AtomicU64,
+}
+
+impl ShieldMetrics {
+    pub fn record_decision(&self, decision: &str) {
+        match decision {
+            "pass-real" => {
+                self.req_pass_real.fetch_add(1, Ordering::Relaxed);
+            }
+            "watch-sensor" => {
+                self.req_watch_sensor.fetch_add(1, Ordering::Relaxed);
+            }
+            "watch-beacon" => {
+                self.req_watch_beacon.fetch_add(1, Ordering::Relaxed);
+            }
+            "observe-404" => {
+                self.req_observe_404.fetch_add(1, Ordering::Relaxed);
+            }
+            "decoy-200" => {
+                self.req_decoy_200.fetch_add(1, Ordering::Relaxed);
+            }
+            "throttled-429" => {
+                self.req_throttled_429.fetch_add(1, Ordering::Relaxed);
+            }
+            "blocked-403" => {
+                self.req_blocked_403.fetch_add(1, Ordering::Relaxed);
+            }
+            "allow" => {
+                self.req_ext_authz_allow.fetch_add(1, Ordering::Relaxed);
+            }
+            "block" => {
+                self.req_ext_authz_block.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn render_prometheus(
+        &self,
+        active_sessions: usize,
+        active_blocks: usize,
+        waf_healthy: bool,
+    ) -> String {
+        let mut out = String::with_capacity(1024);
+        out.push_str("# HELP artexpot_shield_requests_total Total shield HTTP requests by decision.\n");
+        out.push_str("# TYPE artexpot_shield_requests_total counter\n");
+        for (label, counter) in [
+            ("pass-real", &self.req_pass_real),
+            ("watch-sensor", &self.req_watch_sensor),
+            ("watch-beacon", &self.req_watch_beacon),
+            ("observe-404", &self.req_observe_404),
+            ("decoy-200", &self.req_decoy_200),
+            ("throttled-429", &self.req_throttled_429),
+            ("blocked-403", &self.req_blocked_403),
+            ("allow", &self.req_ext_authz_allow),
+            ("block", &self.req_ext_authz_block),
+        ] {
+            out.push_str(&format!(
+                "artexpot_shield_requests_total{{decision=\"{label}\"}} {}\n",
+                counter.load(Ordering::Relaxed)
+            ));
+        }
+
+        out.push_str("# HELP artexpot_shield_active_sessions Current active decoy session count.\n");
+        out.push_str("# TYPE artexpot_shield_active_sessions gauge\n");
+        out.push_str(&format!("artexpot_shield_active_sessions {active_sessions}\n"));
+
+        out.push_str("# HELP artexpot_shield_active_blocks Current active bounded block count.\n");
+        out.push_str("# TYPE artexpot_shield_active_blocks gauge\n");
+        out.push_str(&format!("artexpot_shield_active_blocks {active_blocks}\n"));
+
+        out.push_str("# HELP artexpot_shield_config_reloads_total Total shield.json reload attempts by result.\n");
+        out.push_str("# TYPE artexpot_shield_config_reloads_total counter\n");
+        out.push_str(&format!(
+            "artexpot_shield_config_reloads_total{{result=\"ok\"}} {}\n",
+            self.config_reloads_ok.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "artexpot_shield_config_reloads_total{{result=\"rejected\"}} {}\n",
+            self.config_reloads_rejected.load(Ordering::Relaxed)
+        ));
+
+        out.push_str("# HELP artexpot_shield_s3_canary_escalations_total Cross-protocol S3 canary escalations.\n");
+        out.push_str("# TYPE artexpot_shield_s3_canary_escalations_total counter\n");
+        out.push_str(&format!(
+            "artexpot_shield_s3_canary_escalations_total {}\n",
+            self.s3_canary_escalations.load(Ordering::Relaxed)
+        ));
+
+        out.push_str("# HELP artexpot_shield_waf_healthy Whether remote WAF sink is healthy (1=healthy, 0=degraded).\n");
+        out.push_str("# TYPE artexpot_shield_waf_healthy gauge\n");
+        out.push_str(&format!(
+            "artexpot_shield_waf_healthy {}\n",
+            if waf_healthy { 1 } else { 0 }
+        ));
+
+        out.push_str("# HELP artexpot_shield_edge_auth_rejected_total Requests rejected by edge HMAC authentication.\n");
+        out.push_str("# TYPE artexpot_shield_edge_auth_rejected_total counter\n");
+        out.push_str(&format!(
+            "artexpot_shield_edge_auth_rejected_total {}\n",
+            self.edge_auth_rejected.load(Ordering::Relaxed)
+        ));
+
+        out
+    }
+}
+
 pub struct ShieldEngine {
     config: Arc<ConfigManager>,
     store: Arc<DecoySessionStore>,
     blocks: Arc<BlockCoordinator>,
     canary_key: [u8; CANARY_KEY_BYTES],
+    internal_token: Option<String>,
+    metrics: Arc<ShieldMetrics>,
     policy_trace: Option<Arc<TraceRecorder>>,
+}
+
+impl fmt::Debug for ShieldEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShieldEngine")
+            .field("config", &self.config)
+            .field("store", &self.store)
+            .field("blocks", &self.blocks)
+            .field("canary_key", &"[REDACTED]")
+            .field(
+                "internal_token",
+                &self.internal_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("metrics", &self.metrics)
+            .finish()
+    }
 }
 
 impl ShieldEngine {
@@ -52,13 +194,50 @@ impl ShieldEngine {
             store,
             blocks,
             canary_key,
+            internal_token: None,
+            metrics: Arc::new(ShieldMetrics::default()),
             policy_trace: None,
         }
+    }
+
+    pub fn with_internal_token(mut self, token: Option<String>) -> Self {
+        self.internal_token = token.filter(|t| !t.trim().is_empty());
+        self
     }
 
     pub fn with_policy_trace(mut self, trace: Arc<TraceRecorder>) -> Self {
         self.policy_trace = Some(trace);
         self
+    }
+
+    pub fn metrics(&self) -> &Arc<ShieldMetrics> {
+        &self.metrics
+    }
+
+    pub fn has_internal_token(&self) -> bool {
+        self.internal_token.is_some()
+    }
+
+    /// Constant-time verification of an internal bearer token (`Authorization: Bearer <tok>`).
+    pub fn verify_internal_token(&self, bearer_token: Option<&str>) -> bool {
+        let Some(expected) = self.internal_token.as_deref() else {
+            return false;
+        };
+        let Some(given) = bearer_token else {
+            return false;
+        };
+        if given.len() != expected.len() {
+            return false;
+        }
+        bool::from(given.as_bytes().ct_eq(expected.as_bytes()))
+    }
+
+    pub fn render_prometheus_metrics(&self) -> String {
+        let active_sessions = self.store.session_count();
+        let active_blocks = self.blocks.local().active_blocks(now_secs()).len();
+        let waf_healthy = self.blocks.waf_healthy();
+        self.metrics
+            .render_prometheus(active_sessions, active_blocks, waf_healthy)
     }
 
     pub fn config_manager(&self) -> &Arc<ConfigManager> {
@@ -109,11 +288,49 @@ impl ShieldEngine {
     }
 
     pub fn reload_config_bytes(&self, bytes: &[u8]) -> Result<u64, ConfigError> {
-        self.config.reload_from_bytes(bytes)
+        match self.config.reload_from_bytes(bytes) {
+            Ok(cfg_gen) => {
+                self.metrics
+                    .config_reloads_ok
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(cfg_gen)
+            }
+            Err(e) => {
+                self.metrics
+                    .config_reloads_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(e)
+            }
+        }
     }
 
+    /// Hot-reload `shield.json` from disk while preserving persisted `policy.json`
+    /// `mode` and `paused` state and re-applying environment overrides.
     pub fn reload_config_file(&self, path: &Path) -> Result<u64, ConfigError> {
-        self.config.reload_from_file(path)
+        let persisted_pol = self
+            .store
+            .sync_policy_from_disk()
+            .unwrap_or_else(|_| self.store.policy_state());
+        let res = self.config.reload_from_file_with(path, |cfg| {
+            cfg.apply_env_overrides()?;
+            cfg.mode = persisted_pol.mode;
+            Ok(())
+        });
+        match res {
+            Ok(cfg_gen) => {
+                self.blocks.set_paused_from_disk(persisted_pol.paused);
+                self.metrics
+                    .config_reloads_ok
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(cfg_gen)
+            }
+            Err(e) => {
+                self.metrics
+                    .config_reloads_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(e)
+            }
+        }
     }
 
     pub async fn unblock_source(&self, source: &str) -> Result<bool, SinkError> {
@@ -151,6 +368,9 @@ impl ShieldEngine {
         }
         self.store.mark_blocked(source);
         self.blocks.block_source(source, cfg.block_ttl_secs).await?;
+        self.metrics
+            .s3_canary_escalations
+            .fetch_add(1, Ordering::Relaxed);
         if let Some(ref tr) = self.policy_trace {
             tr.record_action(
                 "FollowDecoyLead",
@@ -162,7 +382,7 @@ impl ShieldEngine {
             );
         }
         let _ = self.store.append_event(&ShieldEvent {
-            ts: Utc::now().to_rfc3339(),
+            ts: format_utc_rfc3339_now(),
             request_id: next_request_id(),
             source: source.to_string(),
             method: "S3".to_string(),
@@ -179,6 +399,21 @@ impl ShieldEngine {
     /// Process an inbound HTTP request through classification, observe/enforce
     /// policy, per-source RPM budgets, two-step trap-to-block, and telemetry.
     pub async fn handle_request(
+        &self,
+        method: &Method,
+        raw_path: &str,
+        headers: &HeaderMap,
+        source: &str,
+        body: &[u8],
+    ) -> ShieldReply {
+        let reply = self
+            .handle_request_inner(method, raw_path, headers, source, body)
+            .await;
+        self.metrics.record_decision(reply.decision);
+        reply
+    }
+
+    async fn handle_request_inner(
         &self,
         method: &Method,
         raw_path: &str,
@@ -245,7 +480,7 @@ impl ShieldEngine {
                     None => true,
                 };
                 let _ = self.store.append_event(&ShieldEvent {
-                    ts: Utc::now().to_rfc3339(),
+                    ts: format_utc_rfc3339_now(),
                     request_id: req_id.clone(),
                     source: source.to_string(),
                     method: method.as_str().to_string(),
@@ -309,7 +544,7 @@ impl ShieldEngine {
                 );
             }
             let _ = self.store.append_event(&ShieldEvent {
-                ts: Utc::now().to_rfc3339(),
+                ts: format_utc_rfc3339_now(),
                 request_id: req_id.to_string(),
                 source: source.to_string(),
                 method: method.as_str().to_string(),
@@ -353,7 +588,7 @@ impl ShieldEngine {
             self.store.consume_budget(source, now_secs())
         {
             let _ = self.store.append_event(&ShieldEvent {
-                ts: Utc::now().to_rfc3339(),
+                ts: format_utc_rfc3339_now(),
                 request_id: req_id.to_string(),
                 source: source.to_string(),
                 method: method.as_str().to_string(),
@@ -394,7 +629,7 @@ impl ShieldEngine {
         }
 
         let _ = self.store.append_event(&ShieldEvent {
-            ts: Utc::now().to_rfc3339(),
+            ts: format_utc_rfc3339_now(),
             request_id: req_id.to_string(),
             source: source.to_string(),
             method: method.as_str().to_string(),
@@ -449,7 +684,7 @@ impl ShieldEngine {
                 );
             }
             let _ = self.store.append_event(&ShieldEvent {
-                ts: Utc::now().to_rfc3339(),
+                ts: format_utc_rfc3339_now(),
                 request_id: req_id.to_string(),
                 source: source.to_string(),
                 method: method.as_str().to_string(),
@@ -541,7 +776,7 @@ impl ShieldEngine {
         }
 
         let _ = self.store.append_event(&ShieldEvent {
-            ts: Utc::now().to_rfc3339(),
+            ts: format_utc_rfc3339_now(),
             request_id: req_id.to_string(),
             source: source.to_string(),
             method: method.as_str().to_string(),
@@ -579,7 +814,7 @@ impl ShieldEngine {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
         let _ = self.store.append_event(&ShieldEvent {
-            ts: Utc::now().to_rfc3339(),
+            ts: format_utc_rfc3339_now(),
             request_id: req_id.to_string(),
             source: source.to_string(),
             method: method.as_str().to_string(),
@@ -607,6 +842,77 @@ pub fn next_request_id() -> String {
     let mut b = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut b);
     format!("shd-{}", hex::encode(b))
+}
+
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((mtime, meta.len()))
+}
+
+/// Spawn a background mtime/size watcher that hot-reloads `shield.json` on change,
+/// preserving persisted `policy.json` mode/paused state and `LastKnownGoodConfig`.
+pub fn spawn_config_watcher(
+    engine: Arc<ShieldEngine>,
+    config_path: PathBuf,
+    poll_interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let mut last_stamp = file_stamp(&config_path);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(poll_interval);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let current = file_stamp(&config_path);
+            if let Some(stamp) = current
+                && Some(stamp) != last_stamp
+            {
+                last_stamp = Some(stamp);
+                match engine.reload_config_file(&config_path) {
+                    Ok(cfg_gen) => {
+                        eprintln!(
+                            "artexpot-shield hot-reloaded {} (config_gen={cfg_gen})",
+                            config_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "artexpot-shield rejected config reload {}: {err}",
+                            config_path.display()
+                        );
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Spawn a Unix `SIGHUP` handler that immediately triggers `engine.reload_config_file`.
+#[cfg(unix)]
+pub fn spawn_sighup_reloader(
+    engine: Arc<ShieldEngine>,
+    config_path: PathBuf,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sig = signal(SignalKind::hangup()).ok()?;
+    Some(tokio::spawn(async move {
+        while sig.recv().await.is_some() {
+            match engine.reload_config_file(&config_path) {
+                Ok(cfg_gen) => {
+                    eprintln!(
+                        "artexpot-shield SIGHUP reloaded {} (config_gen={cfg_gen})",
+                        config_path.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "artexpot-shield SIGHUP rejected {}: {err}",
+                        config_path.display()
+                    );
+                }
+            }
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -665,5 +971,70 @@ mod tests {
         // 4. Operator unblock clears block and session
         assert!(engine.unblock_source("203.0.113.9").await.unwrap());
         assert!(!engine.blocks().check_source_fail_open("203.0.113.9"));
+    }
+
+    #[tokio::test]
+    async fn live_config_watcher_reloads_valid_preserves_policy_mode_and_rejects_invalid() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("shield.json");
+        let initial = ShieldConfig::default();
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+
+        let cm = Arc::new(ConfigManager::new(initial.clone()).unwrap());
+        let store = Arc::new(
+            DecoySessionStore::load(dir.path(), initial.max_sessions, initial.rpm_budget).unwrap(),
+        );
+        let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
+        let coord = Arc::new(BlockCoordinator::new(dir.path(), local, None, 30));
+        let engine = Arc::new(ShieldEngine::new(cm, store, coord, generate_canary_key()));
+
+        // Persist Observe + paused (mode off) in policy.json
+        engine.store().set_mode_off().unwrap();
+        engine.sync_from_disk();
+        assert_eq!(engine.config_manager().current().0.mode, ShieldMode::Observe);
+        assert!(engine.blocks().is_paused());
+
+        let watcher = spawn_config_watcher(
+            Arc::clone(&engine),
+            cfg_path.clone(),
+            Duration::from_millis(50),
+        );
+
+        // 1. Write valid shield.json attempting to add a new probe path AND mode="enforce".
+        // Hot-reload MUST pick up the new probe_path while preserving policy.json Observe + paused!
+        let mut updated = ShieldConfig {
+            mode: ShieldMode::Enforce,
+            ..Default::default()
+        };
+        updated.probe_paths.push("/admin-canary-v2".to_string());
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&updated).unwrap()).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let (cur_cfg, cur_gen) = engine.config_manager().current();
+        assert!(cur_gen >= 2, "expected config_gen >= 2, got {cur_gen}");
+        assert!(cur_cfg.probe_paths.contains(&"/admin-canary-v2".to_string()));
+        assert_eq!(
+            cur_cfg.mode,
+            ShieldMode::Observe,
+            "hot-reload must preserve persisted policy.json mode"
+        );
+        assert!(
+            engine.blocks().is_paused(),
+            "hot-reload must preserve persisted policy.json paused state"
+        );
+        assert_eq!(engine.metrics().config_reloads_ok.load(Ordering::Relaxed), 1);
+
+        // 2. Write malformed shield.json -> LastKnownGoodConfig preserved & rejected counter incremented!
+        std::fs::write(&cfg_path, b"{ invalid json !!!").unwrap();
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let (after_bad, after_bad_gen) = engine.config_manager().current();
+        assert_eq!(after_bad_gen, cur_gen);
+        assert!(after_bad.probe_paths.contains(&"/admin-canary-v2".to_string()));
+        assert_eq!(
+            engine.metrics().config_reloads_rejected.load(Ordering::Relaxed),
+            1
+        );
+
+        watcher.abort();
     }
 }

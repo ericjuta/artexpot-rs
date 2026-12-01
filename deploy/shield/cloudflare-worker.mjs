@@ -177,7 +177,8 @@ function buildSanitizedHeaders(request, verifiedBot) {
     request.headers.get("cf-connecting-ip") ||
     request.headers.get("x-forwarded-for") ||
     "0.0.0.0";
-  out.set("x-forwarded-for", clientIp.split(",")[0].trim());
+  const normalizedIp = clientIp.split(",")[0].trim() || "0.0.0.0";
+  out.set("x-forwarded-for", normalizedIp);
 
   const ua = request.headers.get("user-agent");
   if (ua) {
@@ -195,7 +196,56 @@ function buildSanitizedHeaders(request, verifiedBot) {
       out.delete(k);
     }
   }
-  return out;
+  return { headers: out, clientIp: normalizedIp };
+}
+
+function bytesToHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function generateNonce() {
+  const buf = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(buf);
+  return bytesToHex(buf);
+}
+
+/**
+ * Compute X-Shield-Edge-Sig ("sha256=<hex>") using Web Crypto HMAC-SHA256 over:
+ * "{ts}.{nonce}.{method}.{path}.{client_ip}.{verified_bot_0_or_1}"
+ */
+export async function computeEdgeSignature(
+  secret,
+  ts,
+  nonce,
+  method,
+  path,
+  clientIp,
+  verifiedBot
+) {
+  const encoder = new TextEncoder();
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const payload = `${ts}.${nonce}.${method.toUpperCase()}.${path}.${clientIp}.${verifiedBot ? "1" : "0"}`;
+  const sigBuf = await globalThis.crypto.subtle.sign("HMAC", key, encoder.encode(payload));
+  return `sha256=${bytesToHex(new Uint8Array(sigBuf))}`;
+}
+
+async function attachEdgeAuthHeaders(headers, env, method, path, clientIp, verifiedBot) {
+  const secret = env && typeof env.SHIELD_EDGE_SECRET === "string" ? env.SHIELD_EDGE_SECRET.trim() : "";
+  if (!secret) {
+    return;
+  }
+  const ts = String(Math.floor(Date.now() / 1000));
+  const nonce = generateNonce();
+  const sig = await computeEdgeSignature(secret, ts, nonce, method, path, clientIp, verifiedBot);
+  headers.set("x-shield-edge-ts", ts);
+  headers.set("x-shield-nonce", nonce);
+  headers.set("x-shield-edge-sig", sig);
 }
 
 async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
@@ -232,7 +282,15 @@ export async function handleRequest(request, env = {}, fetchImpl = globalThis.fe
     // Optional fast fail-open precheck against /internal/shield/check for confirmed attackers
     if (cfg.precheckBlock && decision.reason === "public_route") {
       try {
-        const headers = buildSanitizedHeaders(request, false);
+        const { headers, clientIp } = buildSanitizedHeaders(request, false);
+        await attachEdgeAuthHeaders(
+          headers,
+          env,
+          "GET",
+          "/internal/shield/check",
+          clientIp,
+          false
+        );
         const checkResp = await fetchWithTimeout(
           fetchImpl,
           `${shieldOrigin}/internal/shield/check`,
@@ -250,10 +308,12 @@ export async function handleRequest(request, env = {}, fetchImpl = globalThis.fe
   }
 
   // Forward ONLY sanitized headers (no Cookie/Authorization/API keys) and bounded beacon body
-  const headers = buildSanitizedHeaders(request, false);
+  const method = request.method.toUpperCase();
+  const { headers, clientIp } = buildSanitizedHeaders(request, false);
+  await attachEdgeAuthHeaders(headers, env, method, decision.canonical, clientIp, false);
   const targetUrl = `${shieldOrigin}${decision.canonical}`;
   const init = {
-    method: request.method.toUpperCase(),
+    method,
     headers,
   };
 

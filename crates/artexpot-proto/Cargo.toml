@@ -6,7 +6,6 @@ license-file.workspace = true
 
 [dependencies]
 base64.workspace = true
-chrono.workspace = true
 hex.workspace = true
 hmac.workspace = true
 libc.workspace = true

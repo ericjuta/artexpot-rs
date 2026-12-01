@@ -11,7 +11,6 @@
 use crate::crypto::{generate_dh_keypair, modp2048_generator, modp2048_prime, to_fixed_256};
 use crate::gate::{GATE_PATTERN, is_valid_canary, is_valid_id, is_valid_sid};
 use crate::trace::TraceRecorder;
-use chrono::Utc;
 use num_bigint::BigUint;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -28,6 +27,93 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Default per-file byte limit before rotating `<file>` -> `<file>.1` (10 MiB).
+pub const DEFAULT_MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Resolve the configured maximum JSONL log size from `ARTEXPOT_MAX_LOG_BYTES`
+/// (falling back to `DEFAULT_MAX_LOG_BYTES` when unset or invalid).
+pub fn configured_max_log_bytes() -> u64 {
+    std::env::var("ARTEXPOT_MAX_LOG_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_LOG_BYTES)
+}
+
+/// Compute the rotated sibling path (`<file>` -> `<file>.1`).
+pub fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
+/// Append a single JSONL line to `path` under a dedicated sibling `flock`,
+/// atomically rotating `<file>` -> `<file>.1` when the current file size reaches
+/// or exceeds `max_bytes`.
+pub fn append_jsonl_bounded(path: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("log");
+    let lock_path = path.with_file_name(format!(".{fname}.rot.lock"));
+    let _guard = FileLock::acquire(&lock_path)?;
+
+    let limit = max_bytes.max(1);
+    if let Ok(meta) = fs::metadata(path)
+        && meta.len() >= limit
+    {
+        let backup = rotated_log_path(path);
+        fs::rename(path, &backup)?;
+    }
+
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{line}")?;
+    Ok(())
+}
+
+/// Append a single JSONL line using the `ARTEXPOT_MAX_LOG_BYTES` limit (default 10 MiB).
+pub fn append_jsonl_default(path: &Path, line: &str) -> io::Result<()> {
+    append_jsonl_bounded(path, line, configured_max_log_bytes())
+}
+
+/// Read a secret from a regular, non-symlink file with owner-only permissions
+/// (`mode & 0o077 == 0`, e.g. `0600` or `0400`). Trims surrounding whitespace
+/// and rejects empty secrets.
+pub fn read_secret_file(path: &Path) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "secret file {} must be a regular non-symlink file",
+                path.display()
+            ),
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "secret file {} has insecure permissions {:04o}; expected owner-only (0600)",
+                path.display(),
+                mode
+            ),
+        ));
+    }
+    let raw = fs::read_to_string(path)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("secret file {} is empty", path.display()),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -122,9 +208,83 @@ pub fn now_epoch_f64() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Current Unix timestamp in whole seconds (UTC).
+pub fn utc_now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Convert Unix epoch days (1970-01-01 = 0) into Gregorian `(year, month, day)`.
+/// Uses Howard Hinnant's exact civil-from-days algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m as u32, d as u32)
+}
+
+fn utc_parts(ts: i64) -> (i64, u32, u32, u32, u32, u32, usize) {
+    let days = ts.div_euclid(86_400);
+    let secs_of_day = ts.rem_euclid(86_400) as u32;
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+    // 1970-01-01 was Thursday (4 with Sun=0)
+    let wday = (days + 4).rem_euclid(7) as usize;
+    (year, month, day, hour, min, sec, wday)
+}
+
+/// Format a Unix timestamp in seconds as UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_rfc3339_secs(ts: i64) -> String {
+    let (y, m, d, hh, mm, ss, _) = utc_parts(ts);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// Format a Unix timestamp in seconds with `.000Z` fractional seconds (`YYYY-MM-DDTHH:MM:SS.000Z`).
+pub fn format_utc_iso_millis(ts: i64, millis: u32) -> String {
+    let (y, m, d, hh, mm, ss, _) = utc_parts(ts);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
+}
+
+/// Format a Unix timestamp as an IMF-fixdate / RFC 2822 GMT HTTP date (`Thu, 01 Jan 1970 00:00:00 GMT`).
+pub fn format_utc_http_date(ts: i64) -> String {
+    const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (y, m, d, hh, mm, ss, wday) = utc_parts(ts);
+    let w = WDAYS[wday];
+    let mon = MONTHS[(m as usize).saturating_sub(1).min(11)];
+    format!("{w}, {d:02} {mon} {y:04} {hh:02}:{mm:02}:{ss:02} GMT")
+}
+
+/// Current UTC timestamp formatted as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_rfc3339_now() -> String {
+    format_utc_rfc3339_secs(utc_now_unix())
+}
+
+/// Current UTC timestamp formatted compactly for filenames (`YYYYMMDD-HHMMSS`).
+pub fn format_utc_compact_now() -> String {
+    let (y, m, d, hh, mm, ss, _) = utc_parts(utc_now_unix());
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+}
+
 pub fn now_iso() -> (f64, String) {
-    let t = now_epoch_f64();
-    let iso = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let t = dur.as_secs_f64();
+    let iso = format_utc_iso_millis(dur.as_secs() as i64, dur.subsec_millis());
     (t, iso)
 }
 
@@ -487,19 +647,9 @@ impl StateStore {
             }
         }
         let line = serde_json::to_string(&Value::Object(obj))?;
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.v2_dir.join("timeline.jsonl"))?;
-            writeln!(f, "{line}")?;
-        }
+        append_jsonl_default(&self.v2_dir.join("timeline.jsonl"), &line)?;
         if alert {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.v2_dir.join("alerts.jsonl"))?;
-            writeln!(f, "{line}")?;
+            append_jsonl_default(&self.v2_dir.join("alerts.jsonl"), &line)?;
         }
         Ok(())
     }
@@ -525,5 +675,93 @@ impl StateStore {
             rows.drain(..rows.len() - max_lines);
         }
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    #[test]
+    fn bounded_jsonl_rotates_atomically_at_max_bytes() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("events.jsonl");
+        let backup = rotated_log_path(&log_path);
+
+        let line1 = r#"{"seq":1,"payload":"aaaaaaaaaaaaaaaaaaaa"}"#;
+        let line2 = r#"{"seq":2,"payload":"bbbbbbbbbbbbbbbbbbbb"}"#;
+        let line3 = r#"{"seq":3,"payload":"cccccccccccccccccccc"}"#;
+
+        append_jsonl_bounded(&log_path, line1, 60).unwrap();
+        assert!(!backup.exists());
+
+        // File is now ~44 bytes (< 60), so line2 appends to the active file (bringing it to ~88 bytes).
+        append_jsonl_bounded(&log_path, line2, 60).unwrap();
+        assert!(!backup.exists());
+
+        // File is now >= 60 bytes, so line3 atomically rotates active -> .1 before writing line3.
+        append_jsonl_bounded(&log_path, line3, 60).unwrap();
+        assert!(backup.exists());
+
+        let active = fs::read_to_string(&log_path).unwrap();
+        let rotated = fs::read_to_string(&backup).unwrap();
+        assert_eq!(active.trim(), line3);
+        assert!(rotated.contains(line1));
+        assert!(rotated.contains(line2));
+    }
+
+    #[test]
+    fn read_secret_file_enforces_mode_and_rejects_symlinks() {
+        let dir = tempdir().unwrap();
+        let secret = dir.path().join("secret.key");
+        fs::write(&secret, "super-secret-value\n").unwrap();
+
+        // 0644 must be rejected
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_secret_file(&secret).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 0600 must succeed and trim trailing newline
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_secret_file(&secret).unwrap(), "super-secret-value");
+
+        // Symlink must be rejected even if target is 0600
+        let link = dir.path().join("secret.link");
+        symlink(&secret, &link).unwrap();
+        let err = read_secret_file(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn utc_formatters_match_known_rfc3339_and_http_date_vectors() {
+        assert_eq!(format_utc_rfc3339_secs(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_utc_http_date(0),
+            "Thu, 01 Jan 1970 00:00:00 GMT"
+        );
+        // 2000-02-29T12:34:56Z (century leap year)
+        assert_eq!(
+            format_utc_rfc3339_secs(951_827_696),
+            "2000-02-29T12:34:56Z"
+        );
+        assert_eq!(
+            format_utc_http_date(951_827_696),
+            "Tue, 29 Feb 2000 12:34:56 GMT"
+        );
+        // 2026-12-01T00:00:00Z (Tuesday)
+        assert_eq!(
+            format_utc_rfc3339_secs(1_796_083_200),
+            "2026-12-01T00:00:00Z"
+        );
+        assert_eq!(
+            format_utc_http_date(1_796_083_200),
+            "Tue, 01 Dec 2026 00:00:00 GMT"
+        );
+        assert_eq!(
+            format_utc_iso_millis(1_796_083_200, 42),
+            "2026-12-01T00:00:00.042Z"
+        );
     }
 }
