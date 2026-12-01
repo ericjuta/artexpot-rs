@@ -9,13 +9,14 @@
     "s3-decoy",
     "tls-tarpit",
     "shield",
+    "shield-boundary",
     "formal-verification"
   ],
   "steps": [
     {
       "id": "defensive-overview",
       "title": "Six defensive crates, zero offensive paths",
-      "body": "artexpot-rs rewrites the defensive telemetry, decoy, and listener infrastructure from NebuSec/ArtexPot as six crates and excludes every offensive implant, loader, dropper, and remote execution path. Inbound probes reach artexpot-server, artexpot-s3, artexpot-listener, or artexpot-shield, and artexpot-server delegates authenticated telemetry frames to the shared artexpot-proto core. State is compartmented: only the server side mounts the artexpot-state volume with its private keys, while artexpot-shield keeps its own volumes and artexpot-ctl operates both through the same flock locks.",
+      "body": "artexpot-rs rewrites the defensive telemetry, decoy, and listener infrastructure from NebuSec/ArtexPot as six crates and excludes every offensive implant, loader, dropper, and remote execution path. Inbound probes reach artexpot-server on :18080, artexpot-s3 on :18090, artexpot-listener on :62311, or the artexpot-shield edge listener on :18070, and artexpot-server delegates authenticated telemetry frames to the shared artexpot-proto core. Shield's internal listener on :18071 stays on the artexpot-net bridge and is never published. State is compartmented: only the server side mounts the artexpot-state volume with its private keys, while artexpot-shield keeps its own volumes and artexpot-ctl operates both through the same flock locks.",
       "view": "overview",
       "component": "artexpot-server"
     },
@@ -35,8 +36,8 @@
     },
     {
       "id": "s3-decoy-store",
-      "title": "Read-only S3 decoy with Shield canary verification",
-      "body": "artexpot-s3 emulates read-only S3 bucket listings and object reads while rejecting all write methods with 403 AccessDenied. Path & Symlink Guard inspects non-following metadata and canonical paths so symlinks and traversal return 404 NoSuchKey while HEAD preserves the true Content-Length. When a request presents an artexpot-shield minted access key, artexpot-s3 verifies its HMAC statelessly against the read-only artexpot-shield-canary volume and logs cred_src shield_hmac:<tag> in s3_access.jsonl.",
+      "title": "Read-only S3 decoy that escalates Shield canaries",
+      "body": "artexpot-s3 emulates read-only S3 bucket listings and object reads while rejecting all write methods with 403 AccessDenied. Path & Symlink Guard inspects non-following metadata and canonical paths so symlinks and traversal return 404 NoSuchKey while HEAD preserves the true Content-Length. When a request presents an artexpot-shield minted access key, artexpot-s3 verifies its HMAC statelessly against the read-only artexpot-shield-canary volume, logs cred_src shield_hmac:<tag> in s3_access.jsonl, and sends an async, fail-open, 250ms-bounded, domain-separated HMAC-SHA256 POST to artexpot-shield:18071/internal/shield/s3-canary-hit. In enforce mode Shield turns a hit from a source that already followed a decoy lead into a bounded 403 block and counts it in artexpot_shield_s3_canary_escalations_total.",
       "view": "s3-decoy",
       "component": "artexpot-s3"
     },
@@ -50,14 +51,21 @@
     {
       "id": "artexpot-shield",
       "title": "Observe-by-default web deception with fail-open blocks",
-      "body": "Hardened edge adapters in deploy/shield/ forward only decoy paths to artexpot-shield, and the pure RouteClassifier lets real routes, writes, and verified crawlers pass untouched. In enforce mode a probe gets a deterministic HMAC-seeded DecoyMaze page, a Mode 1 Watch sensor with SHA-384 SRI, and a honey .js.map, but a source is blocked only after it follows a decoy lead (TrapRequiresDecoyLead). DecoySessionStore bounds sessions and budgets under flock, and BlockCoordinator answers /internal/shield/check fail-open through WebhookBlockSink. artexpot-shield never mounts artexpot-state.",
+      "body": "Hardened edge adapters in deploy/shield/ forward only decoy paths to artexpot-shield, and the pure RouteClassifier lets real routes, writes, and verified crawlers pass untouched. In enforce mode a probe gets a deterministic HMAC-seeded DecoyMaze page, a Mode 1 Watch sensor with SHA-384 SRI, and a honey .js.map, but a source is blocked only after it follows a decoy lead (TrapRequiresDecoyLead). DecoySessionStore bounds sessions and budgets under flock, and BlockCoordinator answers /internal/shield/check fail-open through an HTTPS WebhookBlockSink. shield.json hot-reloads on SIGHUP or an mtime change without losing the policy.json mode or the last known good config, and JSONL logs rotate at 10 MiB. artexpot-shield never mounts artexpot-state.",
       "view": "shield",
       "component": "artexpot-shield"
     },
     {
+      "id": "shield-trust-boundary",
+      "title": "Split edge and internal listeners on artexpot-shield",
+      "body": "artexpot-shield runs two routers. The edge listener on :18070 is the only published Shield port and serves /__shield/*, exact decoys, and /internal/shield/check; it honors forwarded client IPs and X-Shield-Verified-Bot only from trusted_proxies CIDRs or with an Edge HMAC-SHA256 signature whose nonce is new to seen_nonces.log. Nginx, Caddy, and the Worker strip sensitive and X-Shield-* headers and turn Shield 5xx or timeouts into a plain 404, so nothing leaks to origin. The internal listener on :18071 lives only on artexpot-net and serves /internal/shield/status, Prometheus /metrics, and the HMAC-signed /internal/shield/s3-canary-hit bridge from artexpot-s3.",
+      "view": "shield-boundary",
+      "component": "shield-edge-listener"
+    },
+    {
       "id": "formal-verification",
-      "title": "Six TLA+ specs wired directly to production traces",
-      "body": "Six TLA+ specifications cover the session engine, canary handshake, and passive TLS listener plus the Shield policy, budget and session store, and WAF block sink (ShieldPolicy.tla, ShieldBudgetAndSession.tla, WafBlockSink.tla). specs/verify.sh runs 19 model checks: 6 exhaustive fixed models that pass and 13 buggy configurations that must reproduce their invariant violation. TraceRecorder captures JSONL transitions from production code, and everystate conform checks all six specs against live traces during cargo test.",
+      "title": "Six TLA+ specs and a gated release pipeline",
+      "body": "Six TLA+ specifications cover the session engine, canary handshake, and passive TLS listener plus the Shield policy, budget and session store, and WAF block sink. specs/verify.sh runs 19 everystate checks: 6 fixed models that pass and 13 buggy configurations that must reproduce their invariant violation. TraceRecorder captures JSONL transitions from production code, and everystate conform checks all six specs against live traces during cargo test alongside 56 Rust tests. CI adds 9 Worker tests, cargo audit --deny warnings, and live Compose, Nginx, and Caddy smoke tests, and a version tag drives release.yml to publish Linux and macOS tarballs, SHA256SUMS, and five GHCR images.",
       "view": "formal-verification",
       "component": "everystate"
     }
