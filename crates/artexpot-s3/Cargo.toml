@@ -5,9 +5,9 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+artexpot-proto = { path = "../artexpot-proto" }
 artexpot-shield = { path = "../artexpot-shield" }
 axum.workspace = true
-chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
 http.workspace = true

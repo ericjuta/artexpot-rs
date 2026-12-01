@@ -6,20 +6,22 @@
 //! - `ListBuckets`, `ListObjects` V1/V2 (`prefix`, `delimiter`), `GetBucketLocation`, `HEAD`/`GET`
 //! - Canonical path-traversal protection and per-credential source attribution (`cred_src`)
 
+use artexpot_proto::state::{
+    append_jsonl_default, format_utc_http_date, format_utc_iso_millis, format_utc_rfc3339_now,
+    utc_now_unix,
+};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::Response;
-use chrono::{DateTime, Utc};
 use md5::{Digest, Md5};
 use percent_encoding::percent_decode_str;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,6 +47,10 @@ pub struct S3Config {
     /// Optional shared HMAC-SHA256 canary key for stateless verification of
     /// `artexpot-shield`-minted synthetic S3 access keys.
     pub shield_canary_key: Option<[u8; 32]>,
+    /// Optional internal `artexpot-shield` escalation URL
+    /// (e.g. `http://artexpot-shield:18071/internal/shield/s3-canary-hit`).
+    /// Notified asynchronously with a bounded 250ms timeout and fail-open semantics.
+    pub shield_notify_url: Option<String>,
 }
 
 fn discover_decoy_buckets(root: &Path) -> Vec<String> {
@@ -174,17 +180,11 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn iso_time(ts: i64) -> String {
-    DateTime::<Utc>::from_timestamp(ts, 0)
-        .unwrap_or_else(Utc::now)
-        .format("%Y-%m-%dT%H:%M:%S.000Z")
-        .to_string()
+    format_utc_iso_millis(ts, 0)
 }
 
 fn rfc2822_time(ts: i64) -> String {
-    DateTime::<Utc>::from_timestamp(ts, 0)
-        .unwrap_or_else(Utc::now)
-        .format("%a, %d %b %Y %H:%M:%S GMT")
-        .to_string()
+    format_utc_http_date(ts)
 }
 
 fn base_headers() -> Vec<(&'static str, String)> {
@@ -558,13 +558,8 @@ fn append_access_log(path: &Path, rec: &serde_json::Value) {
     let Ok(_guard) = ACCESS_LOG_LOCK.lock() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
-        && let Ok(line) = serde_json::to_string(rec)
-    {
-        let _ = writeln!(f, "{line}");
+    if let Ok(line) = serde_json::to_string(rec) {
+        let _ = append_jsonl_default(path, &line);
     }
 }
 
@@ -599,9 +594,27 @@ async fn handle_axum(State(cfg): State<Arc<S3Config>>, req: Request<Body>) -> Re
         &headers,
     );
 
+    if let Some(ref cred_src) = reply.cred_src
+        && cred_src.starts_with("shield_hmac:")
+        && let (Some(url), Some(canary_key)) = (&cfg.shield_notify_url, cfg.shield_canary_key)
+    {
+        let notify_url = url.clone();
+        let notify_source = peer_src.clone();
+        let notify_cred = cred_src.clone();
+        tokio::spawn(async move {
+            let _ = notify_shield_canary_hit(
+                &notify_url,
+                &canary_key,
+                &notify_source,
+                &notify_cred,
+            )
+            .await;
+        });
+    }
+
     if let Some(ref log_path) = cfg.log_path {
         let rec = json!({
-            "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "ts": format_utc_rfc3339_now(),
             "src": peer_src,
             "method": method.as_str(),
             "path": full_path,
@@ -623,6 +636,71 @@ async fn handle_axum(State(cfg): State<Arc<S3Config>>, req: Request<Body>) -> Re
     builder
         .body(Body::from(reply.body))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Fire-and-forget, bounded-timeout (250ms), fail-open signed HTTP POST to
+/// `artexpot-shield`'s `/internal/shield/s3-canary-hit` endpoint.
+pub async fn notify_shield_canary_hit(
+    url: &str,
+    canary_key: &[u8; 32],
+    source: &str,
+    cred_src: &str,
+) -> Result<(), std::io::Error> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let Some(rest) = url.strip_prefix("http://") else {
+        return Ok(());
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/internal/shield/s3-canary-hit"),
+    };
+    if authority.is_empty() {
+        return Ok(());
+    }
+    let host_port = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+
+    let body = serde_json::to_vec(&json!({
+        "source": source,
+        "cred_src": cred_src,
+    }))
+    .unwrap_or_default();
+    let ts = utc_now_unix();
+    let sig = artexpot_shield::canary::sign_s3_bridge_request(canary_key, ts, &body);
+
+    let req = format!(
+        concat!(
+            "POST {path} HTTP/1.1\r\n",
+            "Host: {host}\r\n",
+            "Content-Type: application/json\r\n",
+            "Content-Length: {len}\r\n",
+            "X-Shield-S3-Timestamp: {ts}\r\n",
+            "X-Shield-S3-Signature: {sig}\r\n",
+            "Connection: close\r\n\r\n"
+        ),
+        path = path,
+        host = authority,
+        len = body.len(),
+        ts = ts,
+        sig = sig,
+    );
+
+    let fut = async {
+        let mut stream = TcpStream::connect(&host_port).await?;
+        stream.write_all(req.as_bytes()).await?;
+        stream.write_all(&body).await?;
+        stream.flush().await?;
+        let mut buf = Vec::with_capacity(256);
+        let _ = stream.take(1024).read_to_end(&mut buf).await;
+        Ok::<(), std::io::Error>(())
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), fut).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -671,6 +749,7 @@ mod tests {
             mtime_secs: DEFAULT_MTIME_SECS,
             log_path: None,
             shield_canary_key: None,
+            shield_notify_url: None,
         };
 
         let mut hdrs = HeaderMap::new();
@@ -760,6 +839,7 @@ mod tests {
             mtime_secs: DEFAULT_MTIME_SECS,
             log_path: Some(log_path.clone()),
             shield_canary_key: None,
+            shield_notify_url: None,
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -874,12 +954,18 @@ mod tests {
             );
         let expected_cred_src = format!("shield_hmac:{visitor_tag}");
 
+        // Point notify_url to a closed local port to prove S3 responses NEVER stall or fail when Shield is unreachable!
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
         let cfg = Arc::new(S3Config {
             root,
             creds: HashMap::new(),
             mtime_secs: DEFAULT_MTIME_SECS,
             log_path: Some(log_path.clone()),
             shield_canary_key: Some(canary_key),
+            shield_notify_url: Some(format!("http://{closed_addr}/internal/shield/s3-canary-hit")),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

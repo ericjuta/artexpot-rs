@@ -12,6 +12,10 @@ SHIELD_ORIGIN = "https://shield-internal.example.invalid"
 SHIELD_TIMEOUT_MS = "250"
 SHIELD_PRECHECK_BLOCK = "false"
 
+# Optional shared HMAC-SHA256 edge-auth secret (set via `wrangler secret put SHIELD_EDGE_SECRET`,
+# never commit in wrangler.toml). Matches `edge_secret_file` / `ARTEXPOT_SHIELD_EDGE_SECRET` on
+# artexpot-shield when `require_edge_auth = true`.
+
 # Bind explicitly to your zone routes before deploying:
 # routes = [
 #   { pattern = "example.com/*", zone_name = "example.com" }

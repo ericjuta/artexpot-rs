@@ -17,6 +17,12 @@
   "beacon_path": "/__shield/beacon",
   "verified_bot_header": "x-shield-verified-bot",
   "verified_bot_value": "1",
+  "trusted_proxies": [
+    "127.0.0.1/32",
+    "::1/128"
+  ],
+  "require_edge_auth": false,
+  "edge_secret_file": null,
   "rpm_budget": 120,
   "max_sessions": 4096,
   "block_ttl_secs": 60,
@@ -26,6 +32,7 @@
   "sink_kind": "local",
   "webhook_url": null,
   "webhook_secret": null,
+  "webhook_secret_file": null,
   "webhook_timeout_ms": 500,
   "webhook_max_writes_per_min": 30
 }

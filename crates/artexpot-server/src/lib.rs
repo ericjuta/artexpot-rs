@@ -8,16 +8,14 @@
 //!   protocol path through `artexpot_proto::session::SessionEngine`.
 
 use artexpot_proto::session::SessionEngine;
+use artexpot_proto::state::{append_jsonl_default, format_utc_rfc3339_now};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderValue, Request, StatusCode};
 use axum::response::Response;
 use base64::Engine as _;
-use chrono::Utc;
 use serde_json::{Map, Value, json};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -41,18 +39,10 @@ impl ServerState {
     }
 
     fn append_callback(&self, rec: &Value) {
-        if let Ok(_g) = self.log_lock.lock() {
-            if let Some(parent) = self.log_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(mut f) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.log_path)
-                && let Ok(line) = serde_json::to_string(rec)
-            {
-                let _ = writeln!(f, "{line}");
-            }
+        if let Ok(_g) = self.log_lock.lock()
+            && let Ok(line) = serde_json::to_string(rec)
+        {
+            let _ = append_jsonl_default(&self.log_path, &line);
         }
     }
 }
@@ -100,7 +90,7 @@ async fn handle_any(State(state): State<Arc<ServerState>>, req: Request<Body>) -
         .unwrap_or_default();
 
     let mut rec = json!({
-        "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "ts": format_utc_rfc3339_now(),
         "src": src,
         "method": method,
         "path": full_path,
@@ -143,6 +133,7 @@ async fn handle_any(State(state): State<Arc<ServerState>>, req: Request<Body>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use artexpot_proto::session::LoopbackClient;
     use artexpot_proto::state::StateStore;
     use tempfile::tempdir;

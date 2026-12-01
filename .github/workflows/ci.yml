@@ -60,13 +60,25 @@ jobs:
       - name: Run Cloudflare Worker edge adapter tests
         run: node --test deploy/shield/cloudflare-worker.test.mjs
 
+  cargo-audit:
+    name: Dependency Security Audit (cargo-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: taiki-e/install-action@cargo-audit
+
+      - name: Run cargo audit on Cargo.lock
+        run: cargo audit --deny warnings
+
   docker-stack:
-    name: Docker Build & Live Compose Stack Smoke Test
+    name: Docker Build, Live Stack & Edge Adapter Smoke Tests
     runs-on: ubuntu-latest
     env:
       ARTEXPOT_PROBE_HOLD_SECS: "1"
       ARTEXPOT_PASSIVE_LINGER_SECS: "1"
       ARTEXPOT_INIT_CANARY: "selftest-ci-1"
+      ARTEXPOT_SHIELD_INTERNAL_TOKEN: "ci-internal-token-v020"
     steps:
       - uses: actions/checkout@v4
 
@@ -81,8 +93,13 @@ jobs:
           docker compose up -d --wait --wait-timeout 60
           docker compose ps
 
-      - name: Smoke-test live containerized server, S3 decoy, TLS tarpit, Shield, and operator CLI
+      - name: Smoke-test live containerized server, S3 decoy, TLS tarpit, Shield trust boundary, S3->Shield escalation, hot-reload & CLI
         run: |
+          set -euo pipefail
+          SHIELD_CID=$(docker compose ps -q artexpot-shield)
+          NET_NAME=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$SHIELD_CID")
+          echo "Using compose network: $NET_NAME"
+
           python3 - <<'PY'
           import http.client, ssl, socket
 
@@ -126,38 +143,77 @@ jobs:
                   data = tls.recv(1024)
                   assert data == b"", f"expected 0 bytes from tarpit, got {data!r}"
 
-          # 4. artexpot-shield starts in Observe mode (GET /.env -> 404)
+          # 4. artexpot-shield edge listener (18070) NEVER exposes internal admin/metrics/s3-bridge
           cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
+          for method, path in [
+              ("GET", "/internal/shield/status"),
+              ("GET", "/metrics"),
+              ("POST", "/internal/shield/s3-canary-hit"),
+          ]:
+              cs.request(method, path)
+              r_priv = cs.getresponse()
+              r_priv.read()
+              assert r_priv.status == 404, f"edge listener must return 404 on {path}, got {r_priv.status}"
+
+          # 5. artexpot-shield starts in Observe mode (GET /.env -> 404)
           cs.request("GET", "/.env", headers={"X-Forwarded-For": "203.0.113.88"})
           rs = cs.getresponse()
           rs.read()
           assert rs.status == 404, f"expected 404 in observe mode, got {rs.status}"
 
-          print("Initial containerized stack HTTP/S3/TLS/Shield-Observe checks passed.")
+          print("Initial containerized stack HTTP/S3/TLS/Shield-Edge-Isolation checks passed.")
           PY
 
-          # 5. Switch live artexpot-shield to Enforce mode without container restart
+          # 6. Verify internal listener (18071 on artexpot-net) enforces bearer auth & signed S3 bridge
+          docker run --rm -i --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
+          import http.client, json
+
+          def req(method, path, headers=None, body=None):
+              c = http.client.HTTPConnection("artexpot-shield", 18071, timeout=5)
+              c.request(method, path, body=body, headers=headers or {})
+              r = c.getresponse()
+              data = r.read().decode("utf-8")
+              return r.status, data
+
+          assert req("GET", "/internal/shield/status")[0] == 401
+          assert req("GET", "/metrics")[0] == 401
+          assert req("POST", "/internal/shield/s3-canary-hit", {"Content-Type": "application/json"}, '{"source":"203.0.113.9"}')[0] == 401
+
+          auth = {"Authorization": "Bearer ci-internal-token-v020"}
+          st_code, st_body = req("GET", "/internal/shield/status", auth)
+          assert st_code == 200
+          st = json.loads(st_body)
+          assert st["mode"] == "observe" and st["paused"] is False
+
+          m_code, m_body = req("GET", "/metrics", auth)
+          assert m_code == 200 and "artexpot_shield_requests_total" in m_body
+          print("Internal listener bearer auth, unsigned-bridge 401, and /metrics verified.")
+          PY
+
+          # 7. Switch live artexpot-shield to Enforce mode without container restart
           docker compose --profile operator run --rm artexpot-ctl shield mode enforce
 
           python3 - <<'PY'
-          import http.client
+          import http.client, time
 
-          # 6. Enforce mode serves synthetic /.env with verifiable HMAC S3 canary
+          # 8. Enforce mode serves synthetic /.env with verifiable HMAC S3 canary
+          #    First trigger /.env directly (caller peer = compose gateway IP) to establish its decoy lead
           cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
-          cs.request("GET", "/.env", headers={"X-Forwarded-For": "203.0.113.88"})
-          r_env = cs.getresponse()
-          body_env = r_env.read().decode("utf-8")
-          assert r_env.status == 200, f"expected 200 synthetic decoy, got {r_env.status}"
-          assert "noindex" in (r_env.getheader("X-Robots-Tag") or "")
-          assert r_env.getheader("x-request-id")
+          cs.request("GET", "/.env")
+          r_gw = cs.getresponse()
+          body_gw = r_gw.read().decode("utf-8")
+          assert r_gw.status == 200, f"expected 200 synthetic decoy for gateway caller, got {r_gw.status}"
+          assert "noindex" in (r_gw.getheader("X-Robots-Tag") or "")
+          assert r_gw.getheader("x-request-id")
 
           minted_ak = None
-          for line in body_env.splitlines():
+          for line in body_gw.splitlines():
               if line.startswith("AWS_ACCESS_KEY_ID="):
                   minted_ak = line.split("=", 1)[1].strip()
           assert minted_ak and len(minted_ak) == 20, f"bad minted key: {minted_ak!r}"
 
-          # 7. Cross-protocol verification: artexpot-s3 statelessly verifies Shield HMAC canary
+          # 9. Cross-protocol live S3 -> Shield signed escalation:
+          #    artexpot-s3 verifies Shield HMAC canary and notifies artexpot-shield:18071 for the same peer IP
           c_s3 = http.client.HTTPConnection("127.0.0.1", 18090, timeout=5)
           c_s3.request(
               "GET",
@@ -170,7 +226,24 @@ jobs:
           b_s3 = r_s3.read()
           assert r_s3.status == 200 and b"<Name>backups</Name>" in b_s3
 
-          # 8. Follow-through into journeyPrefix triggers bounded 403 block + x-request-id
+          # Wait briefly for async 250ms signed POST escalation to register on Shield
+          escalated = False
+          for _ in range(25):
+              cs.request("GET", "/internal/shield/check")
+              r_esc = cs.getresponse()
+              r_esc.read()
+              if r_esc.status == 403:
+                  escalated = True
+                  break
+              time.sleep(0.1)
+          assert escalated, "expected live S3->Shield signed escalation to block caller IP with 403"
+
+          # 10. Two-step decoy -> journeyPrefix follow-through for proxied client 203.0.113.88 triggers bounded 403 block
+          cs.request("GET", "/.env", headers={"X-Forwarded-For": "203.0.113.88"})
+          r_env = cs.getresponse()
+          r_env.read()
+          assert r_env.status == 200, f"expected 200 synthetic decoy for proxied client, got {r_env.status}"
+
           cs.request("GET", "/__shield/j/backup-index", headers={"X-Forwarded-For": "203.0.113.88"})
           r_j = cs.getresponse()
           r_j.read()
@@ -181,11 +254,25 @@ jobs:
           r_chk.read()
           assert r_chk.status == 403 and r_chk.getheader("x-request-id")
 
-          print("Live containerized Shield Enforce + cross-protocol S3 canary + 403 block passed.")
+          print("Live containerized Shield Enforce + cross-protocol S3->Shield escalation + 403 block passed.")
           PY
 
-          # 9. Operator CLI unblock clears block live without restart
+          # Verify /metrics recorded the S3 canary escalation counter >= 1
+          docker run --rm -i --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
+          import http.client
+          c = http.client.HTTPConnection("artexpot-shield", 18071, timeout=5)
+          c.request("GET", "/metrics", headers={"Authorization": "Bearer ci-internal-token-v020"})
+          r = c.getresponse()
+          body = r.read().decode("utf-8")
+          assert r.status == 200
+          assert "artexpot_shield_s3_canary_escalations_total 1" in body, f"missing escalation metric:\n{body}"
+          print("Prometheus /metrics escalation counter verified.")
+          PY
+
+          # 11. Operator CLI unblock clears blocks live without restart
           docker compose --profile operator run --rm artexpot-ctl shield unblock 203.0.113.88
+          GATEWAY_IP=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "$NET_NAME")
+          docker compose --profile operator run --rm artexpot-ctl shield unblock "$GATEWAY_IP"
 
           python3 - <<'PY'
           import http.client
@@ -197,17 +284,65 @@ jobs:
           print("Live containerized Shield CLI unblock verified.")
           PY
 
-          # 10. Emergency pause (shield mode off) syncs paused=true live without restart, then resume to observe
-          docker compose --profile operator run --rm artexpot-ctl shield mode off
+          # 12. Live shield.json hot-reload (valid update preserves policy.json Enforce; invalid keeps last-known-good)
+          SHIELD_VOL=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/artexpot-shield"}}{{.Name}}{{end}}{{end}}' "$SHIELD_CID")
+          docker run --rm -i --user 10001:10001 -v "$SHIELD_VOL:/var/lib/artexpot-shield" python:3.12-alpine python3 - <<'PY'
+          import json, shutil
+          p = "/var/lib/artexpot-shield/shield.json"
+          shutil.copyfile(p, p + ".ci-bak")
+          with open(p, "r", encoding="utf-8") as f:
+              cfg = json.load(f)
+          cfg["mode"] = "observe"  # Must NOT override persisted policy.json mode=enforce
+          cfg["probe_paths"] = list(dict.fromkeys(cfg.get("probe_paths", []) + ["/ci-hotreload-probe"]))
+          with open(p, "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2)
+          PY
 
           python3 - <<'PY'
-          import http.client, json
+          import http.client, time
           cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
-          cs.request("GET", "/internal/shield/status")
+          reloaded = False
+          for _ in range(30):
+              cs.request("GET", "/ci-hotreload-probe", headers={"X-Forwarded-For": "203.0.113.91"})
+              r = cs.getresponse()
+              body = r.read().decode("utf-8", errors="replace")
+              if r.status == 200 and "noindex" in (r.getheader("X-Robots-Tag") or "") and "/__shield/j/" in body:
+                  reloaded = True
+                  break
+              time.sleep(0.2)
+          assert reloaded, "expected live shield.json hot-reload to serve decoy on /ci-hotreload-probe while preserving Enforce mode"
+          print("Live shield.json valid hot-reload verified.")
+          PY
+
+          # Write corrupt shield.json and confirm last-known-good config remains active, then restore
+          docker run --rm --user 10001:10001 -v "$SHIELD_VOL:/var/lib/artexpot-shield" alpine sh -c 'printf "{broken-json" > /var/lib/artexpot-shield/shield.json'
+          sleep 2.5
+          python3 - <<'PY'
+          import http.client
+          cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
+          cs.request("GET", "/ci-hotreload-probe", headers={"X-Forwarded-For": "203.0.113.92"})
+          r = cs.getresponse()
+          body = r.read().decode("utf-8", errors="replace")
+          assert r.status == 200 and "noindex" in (r.getheader("X-Robots-Tag") or "") and "/__shield/j/" in body, f"expected LKG decoy preserved on corrupt reload, got {r.status} {body[:120]}"
+          print("Live shield.json corrupt-reload LKG preservation verified.")
+          PY
+          docker run --rm --user 10001:10001 -v "$SHIELD_VOL:/var/lib/artexpot-shield" alpine sh -c 'mv /var/lib/artexpot-shield/shield.json.ci-bak /var/lib/artexpot-shield/shield.json'
+
+          # 13. Emergency pause (shield mode off) syncs paused=true live without restart, then resume
+          docker compose --profile operator run --rm artexpot-ctl shield mode off
+
+          docker run --rm -i --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
+          import http.client, json
+          cs = http.client.HTTPConnection("artexpot-shield", 18071, timeout=5)
+          cs.request("GET", "/internal/shield/status", headers={"Authorization": "Bearer ci-internal-token-v020"})
           r_st = cs.getresponse()
           st = json.loads(r_st.read().decode("utf-8"))
           assert r_st.status == 200 and st["paused"] is True, f"expected paused=true, got {st}"
+          PY
 
+          python3 - <<'PY'
+          import http.client
+          cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
           cs.request("GET", "/.env", headers={"X-Forwarded-For": "203.0.113.88"})
           r_off = cs.getresponse()
           r_off.read()
@@ -217,10 +352,10 @@ jobs:
 
           docker compose --profile operator run --rm artexpot-ctl shield mode observe
 
-          python3 - <<'PY'
+          docker run --rm -i --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
           import http.client, json
-          cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
-          cs.request("GET", "/internal/shield/status")
+          cs = http.client.HTTPConnection("artexpot-shield", 18071, timeout=5)
+          cs.request("GET", "/internal/shield/status", headers={"Authorization": "Bearer ci-internal-token-v020"})
           r_st = cs.getresponse()
           st = json.loads(r_st.read().decode("utf-8"))
           assert r_st.status == 200 and st["paused"] is False and st["mode"] == "observe", f"expected observe paused=false, got {st}"
@@ -232,12 +367,177 @@ jobs:
           docker compose --profile operator run --rm artexpot-ctl shield status
           docker compose --profile operator run --rm artexpot-ctl shield selftest
 
-      - name: Dump compose logs on failure
+      - name: Smoke-test live containerized Nginx and Caddy edge adapters
+        run: |
+          set -euo pipefail
+          SHIELD_CID=$(docker compose ps -q artexpot-shield)
+          NET_NAME=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$SHIELD_CID")
+
+          # Switch Shield to enforce so decoy routes return 200 synthetic responses
+          docker compose --profile operator run --rm artexpot-ctl shield mode enforce
+
+          EDGE_DIR=$(mktemp -d)
+          sed -e 's/127\.0\.0\.1:18070/artexpot-shield:18070/g' \
+              -e 's/127\.0\.0\.1:8080/ci-mock-origin:8080/g' \
+              deploy/shield/nginx.conf > "$EDGE_DIR/nginx.conf"
+
+          sed -e 's/^example\.com {/:8088 {/g' \
+              -e 's/127\.0\.0\.1:18070/artexpot-shield:18070/g' \
+              -e 's/127\.0\.0\.1:8080/ci-mock-origin:8080/g' \
+              deploy/shield/caddy.conf > "$EDGE_DIR/Caddyfile"
+
+          cat > "$EDGE_DIR/mock_origin.py" <<'PY'
+          import http.server, json
+
+          class H(http.server.BaseHTTPRequestHandler):
+              def _reply(self):
+                  length = int(self.headers.get("Content-Length", "0"))
+                  if length:
+                      self.rfile.read(length)
+                  payload = json.dumps({
+                      "origin": True,
+                      "method": self.command,
+                      "path": self.path,
+                  }).encode("utf-8")
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(payload)))
+                  self.end_headers()
+                  self.wfile.write(payload)
+              def do_GET(self): self._reply()
+              def do_POST(self): self._reply()
+              def do_HEAD(self): self._reply()
+              def log_message(self, fmt, *args): pass
+
+          http.server.ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
+          PY
+
+          # Start mock origin first so upstream DNS resolves during nginx -t
+          docker run -d --name ci-mock-origin --network "$NET_NAME" \
+            -v "$EDGE_DIR/mock_origin.py:/mock_origin.py:ro" \
+            python:3.12-alpine python3 /mock_origin.py
+
+          # Validate Nginx and Caddy adapter configs directly
+          docker run --rm --network "$NET_NAME" \
+            -v "$EDGE_DIR/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
+            nginx:1-alpine nginx -t
+
+          docker run --rm --network "$NET_NAME" \
+            -v "$EDGE_DIR/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+          # Start live Nginx (18881) and Caddy (18882) containers on artexpot-net
+          docker run -d --name ci-nginx --network "$NET_NAME" \
+            -p 127.0.0.1:18881:80 \
+            -v "$EDGE_DIR/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
+            nginx:1-alpine
+
+          docker run -d --name ci-caddy --network "$NET_NAME" \
+            -p 127.0.0.1:18882:8088 \
+            -v "$EDGE_DIR/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2-alpine
+
+          # Wait for Nginx & Caddy listeners
+          python3 - <<'PY'
+          import http.client, json, time
+
+          def wait_ready(port):
+              for _ in range(40):
+                  try:
+                      c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                      c.request("GET", "/")
+                      r = c.getresponse()
+                      r.read()
+                      if r.status == 200:
+                          return
+                  except Exception:
+                      pass
+                  time.sleep(0.25)
+              raise RuntimeError(f"edge adapter on port {port} did not become ready")
+
+          for name, port in [("nginx", 18881), ("caddy", 18882)]:
+              wait_ready(port)
+
+              def req(method, path, headers=None, body=None):
+                  c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                  c.request(method, path, body=body, headers=headers or {})
+                  r = c.getresponse()
+                  data = r.read().decode("utf-8", errors="replace")
+                  return r.status, dict((k.lower(), v) for k, v in r.getheaders()), data
+
+              # 1. Origin routes, well-known, robots, and POST writes reach mock-origin untouched
+              for method, path, body in [
+                  ("GET", "/", None),
+                  ("GET", "/.well-known/acme-challenge/ci", None),
+                  ("GET", "/robots.txt", None),
+                  ("POST", "/api/data", '{"ok":true}'),
+                  ("POST", "/.env", '{"write":"origin"}'),
+              ]:
+                  st, _, txt = req(method, path, body=body)
+                  assert st == 200, f"{name} {method} {path} expected 200, got {st}"
+                  obj = json.loads(txt)
+                  assert obj["origin"] is True and obj["path"] == path, f"{name} bad origin payload: {obj}"
+
+              # 2. Sensor & decoy routes reach Shield with sensitive + spoofable headers stripped
+              spoof_hdrs = {
+                  "Cookie": "session=secret-cookie",
+                  "Authorization": "Bearer secret-token",
+                  "X-API-Key": "secret-api-key",
+                  "X-Shield-Verified-Bot": "1",
+                  "X-Shield-Original-Uri": "/",
+                  "X-Shield-Edge-Ts": "1700000000",
+                  "X-Shield-Nonce": "spoofed-edge-nonce",
+                  "X-Shield-Edge-Sig": "sha256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                  "X-Shield-S3-Timestamp": "1700000000",
+                  "X-Shield-S3-Signature": "sha256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+              }
+              st_js, _, txt_js = req("GET", "/__shield/watch.js", headers=spoof_hdrs)
+              assert st_js == 200 and '"origin"' not in txt_js and "beacon" in txt_js, f"{name} watch.js failed: {st_js}"
+
+              # If X-Shield-Verified-Bot: 1 had NOT been stripped, Shield would return 404 instead of 200 decoy!
+              st_env, hdr_env, txt_env = req("GET", "/.env", headers=spoof_hdrs)
+              assert st_env == 200 and "AWS_ACCESS_KEY_ID=" in txt_env, f"{name} /.env decoy failed: {st_env} {txt_env[:120]}"
+              assert "noindex" in hdr_env.get("x-robots-tag", "")
+              print(f"{name}: live origin + stripped-header Shield decoy/sensor routing verified.")
+          PY
+
+          # 3. Stop artexpot-shield and prove decoy/sensor routes degrade to 404 (no origin leak)
+          #    while normal origin traffic stays 200 fail-open.
+          docker compose stop artexpot-shield
+
+          python3 - <<'PY'
+          import http.client, json
+
+          for name, port in [("nginx", 18881), ("caddy", 18882)]:
+              def req(method, path):
+                  c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                  c.request(method, path)
+                  r = c.getresponse()
+                  data = r.read().decode("utf-8", errors="replace")
+                  return r.status, dict((k.lower(), v) for k, v in r.getheaders()), data
+
+              for path in ["/.env", "/__shield/watch.js"]:
+                  st, hdrs, txt = req("GET", path)
+                  assert st == 404, f"{name} degraded {path} expected 404, got {st}"
+                  assert "noindex" in hdrs.get("x-robots-tag", ""), f"{name} {path} missing noindex: {hdrs}"
+                  assert hdrs.get("x-shield-decision") == "degrade-404", f"{name} {path} missing degrade-404 header: {hdrs}"
+                  assert '"origin"' not in txt, f"{name} {path} leaked to origin!"
+
+              st_ok, _, txt_ok = req("GET", "/")
+              assert st_ok == 200 and json.loads(txt_ok)["origin"] is True, f"{name} origin failed when Shield stopped"
+              print(f"{name}: Shield-down degrade-404 (zero origin leak) + origin fail-open verified.")
+          PY
+
+      - name: Dump compose and edge adapter logs on failure
         if: failure()
         run: |
-          docker compose ps -a
-          docker compose logs --no-color
+          docker compose ps -a || true
+          docker compose logs --no-color || true
+          docker logs ci-nginx 2>&1 || true
+          docker logs ci-caddy 2>&1 || true
 
-      - name: Tear down stack and volumes
+      - name: Tear down stack, edge containers, and volumes
         if: always()
-        run: docker compose --profile operator down -v
+        run: |
+          docker rm -f ci-nginx ci-caddy ci-mock-origin 2>/dev/null || true
+          docker compose --profile operator down -v

@@ -10,8 +10,8 @@ Upstream ArtexPot bundles defensive honeypot infrastructure together with offens
 
 - The authenticated `0x01` handshake returns an **inert telemetry descriptor** instead of executable code.
 - The TLS listener (`artexpot-listener`) is a **strictly passive probe recorder and tarpit** — it authenticates and logs inbound connections and never sends commands back to peers.
-- The S3 decoy server (`artexpot-s3`) serves read-only decoy objects with strict path-traversal protection, logs access attempts, and statelessly verifies HMAC-minted `artexpot-shield` canary credentials.
-- **`artexpot-shield`** is an observe-by-default defensive web deception and active-defense engine (`watch.js` + `watch.js.map` sensor assets, decoy probe paths, bounded `journeyPrefix` maze, HMAC-minted S3 canaries, and fail-open `ext_authz` / WAF block sinks). It never intercepts real routes, `/.well-known/*`, `/robots.txt`, non-GET/HEAD writes, or verified crawlers.
+- The S3 decoy server (`artexpot-s3`) serves read-only decoy objects with strict path-traversal protection, logs access attempts, statelessly verifies HMAC-minted `artexpot-shield` canary credentials, and asynchronously escalates verified hits to `artexpot-shield` via signed internal POST.
+- **`artexpot-shield`** is an observe-by-default defensive web deception and active-defense engine (`watch.js` + `watch.js.map` sensor assets, decoy probe paths, bounded `journeyPrefix` maze, HMAC-minted S3 canaries, split edge vs internal/admin listeners, `trusted_proxies` CIDR + optional Edge HMAC auth, HTTPS `WebhookBlockSink`, SIGHUP/mtime `shield.json` hot-reload, Prometheus `/metrics`, and fail-open `ext_authz` / WAF block sinks). It never intercepts real routes, `/.well-known/*`, `/robots.txt`, non-GET/HEAD writes, or verified crawlers.
 
 ## 6 Upstream Concurrency & Persistence Bugs Found by `everystate`
 
@@ -94,12 +94,13 @@ Run the TLA+ model checks (6 exhaustive fixed models + 13 negative invariant-vio
 sh specs/verify.sh
 ```
 
-Run all Rust unit tests, live TCP/TLS/HTTP & cross-process `flock` integration tests, live 6-spec `everystate conform` trace conformance tests, strict Clippy lints, and Cloudflare Worker edge adapter tests:
+Run all Rust unit tests, live TCP/TLS/HTTP & cross-process `flock` integration tests, live 6-spec `everystate conform` trace conformance tests, strict Clippy lints, Cloudflare Worker edge adapter tests, and dependency security audits:
 
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 node --test deploy/shield/cloudflare-worker.test.mjs
+cargo audit --deny warnings
 ```
 
 ## Quickstart (`artexpot-ctl`)
@@ -138,8 +139,8 @@ docker compose ps
 Default loopback endpoints (`ARTEXPOT_BIND_IP=127.0.0.1`):
 
 - `http://127.0.0.1:18080` — `artexpot-server` (HTTP callback sink + authenticated `/v2/telemetry` endpoint)
-- `http://127.0.0.1:18090` — `artexpot-s3` (read-only decoy S3 buckets from `deploy/s3/` + stateless Shield HMAC canary verification)
-- `http://127.0.0.1:18070` — `artexpot-shield` (observe-by-default web deception engine + `/internal/shield/check` `ext_authz` service)
+- `http://127.0.0.1:18090` — `artexpot-s3` (read-only decoy S3 buckets from `deploy/s3/`, stateless Shield HMAC canary verification, and live signed escalation to `artexpot-shield:18071`)
+- `http://127.0.0.1:18070` — `artexpot-shield` edge listener (observe-by-default web deception engine + `/internal/shield/check` `ext_authz` service; internal/admin `/internal/shield/status`, `/internal/shield/s3-canary-hit`, and Prometheus `/metrics` are isolated on container-internal `artexpot-shield:18071`)
 - `tls://127.0.0.1:62311` — `artexpot-listener` (passive TLS 1.2+ tarpit and probe recorder)
 
 Operate against the live shared `flock`-backed state volumes with the `operator` profile:
