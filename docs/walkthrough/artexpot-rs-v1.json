@@ -6,7 +6,7 @@
     {
       "id": "defensive-overview",
       "title": "Six defensive crates, zero offensive paths",
-      "body": "artexpot-rs rewrites the defensive telemetry, decoy, and listener infrastructure from NebuSec/ArtexPot as six crates and excludes every offensive implant, loader, dropper, and remote execution path. Inbound probes reach artexpot-server, artexpot-s3, artexpot-listener, or artexpot-shield, and artexpot-server delegates authenticated telemetry frames to the shared artexpot-proto core. State is compartmented: only the server side mounts the artexpot-state volume with its private keys, while artexpot-shield keeps its own volumes and artexpot-ctl operates both through the same flock locks.",
+      "body": "artexpot-rs rewrites the defensive telemetry, decoy, and listener infrastructure from NebuSec/ArtexPot as six crates and excludes every offensive implant, loader, dropper, and remote execution path. Inbound probes reach artexpot-server on :18080, artexpot-s3 on :18090, artexpot-listener on :62311, or the artexpot-shield edge listener on :18070, and artexpot-server delegates authenticated telemetry frames to the shared artexpot-proto core. Shield's internal listener on :18071 stays on the artexpot-net bridge and is never published. State is compartmented: only the server side mounts the artexpot-state volume with its private keys, while artexpot-shield keeps its own volumes and artexpot-ctl operates both through the same flock locks.",
       "view": "overview",
       "component": "artexpot-server"
     },
@@ -26,8 +26,8 @@
     },
     {
       "id": "s3-decoy-store",
-      "title": "Read-only S3 decoy with Shield canary verification",
-      "body": "artexpot-s3 emulates read-only S3 bucket listings and object reads while rejecting all write methods with 403 AccessDenied. Path & Symlink Guard inspects non-following metadata and canonical paths so symlinks and traversal return 404 NoSuchKey while HEAD preserves the true Content-Length. When a request presents an artexpot-shield minted access key, artexpot-s3 verifies its HMAC statelessly against the read-only artexpot-shield-canary volume and logs cred_src shield_hmac:<tag> in s3_access.jsonl.",
+      "title": "Read-only S3 decoy that escalates Shield canaries",
+      "body": "artexpot-s3 emulates read-only S3 bucket listings and object reads while rejecting all write methods with 403 AccessDenied. Path & Symlink Guard inspects non-following metadata and canonical paths so symlinks and traversal return 404 NoSuchKey while HEAD preserves the true Content-Length. When a request presents an artexpot-shield minted access key, artexpot-s3 verifies its HMAC statelessly against the read-only artexpot-shield-canary volume, logs cred_src shield_hmac:<tag> in s3_access.jsonl, and sends an async, fail-open, 250ms-bounded, domain-separated HMAC-SHA256 POST to artexpot-shield:18071/internal/shield/s3-canary-hit. In enforce mode Shield turns a hit from a source that already followed a decoy lead into a bounded 403 block and counts it in artexpot_shield_s3_canary_escalations_total.",
       "view": "s3-decoy",
       "component": "artexpot-s3"
     },
@@ -41,14 +41,21 @@
     {
       "id": "artexpot-shield",
       "title": "Observe-by-default web deception with fail-open blocks",
-      "body": "Hardened edge adapters in deploy/shield/ forward only decoy paths to artexpot-shield, and the pure RouteClassifier lets real routes, writes, and verified crawlers pass untouched. In enforce mode a probe gets a deterministic HMAC-seeded DecoyMaze page, a Mode 1 Watch sensor with SHA-384 SRI, and a honey .js.map, but a source is blocked only after it follows a decoy lead (TrapRequiresDecoyLead). DecoySessionStore bounds sessions and budgets under flock, and BlockCoordinator answers /internal/shield/check fail-open through WebhookBlockSink. artexpot-shield never mounts artexpot-state.",
+      "body": "Hardened edge adapters in deploy/shield/ forward only decoy paths to artexpot-shield, and the pure RouteClassifier lets real routes, writes, and verified crawlers pass untouched. In enforce mode a probe gets a deterministic HMAC-seeded DecoyMaze page, a Mode 1 Watch sensor with SHA-384 SRI, and a honey .js.map, but a source is blocked only after it follows a decoy lead (TrapRequiresDecoyLead). DecoySessionStore bounds sessions and budgets under flock, and BlockCoordinator answers /internal/shield/check fail-open through an HTTPS WebhookBlockSink. shield.json hot-reloads on SIGHUP or an mtime change without losing the policy.json mode or the last known good config, and JSONL logs rotate at 10 MiB. artexpot-shield never mounts artexpot-state.",
       "view": "shield",
       "component": "artexpot-shield"
     },
     {
+      "id": "shield-trust-boundary",
+      "title": "Split edge and internal listeners on artexpot-shield",
+      "body": "artexpot-shield runs two routers. The edge listener on :18070 is the only published Shield port and serves /__shield/*, exact decoys, and /internal/shield/check; it honors forwarded client IPs and X-Shield-Verified-Bot only from trusted_proxies CIDRs or with an Edge HMAC-SHA256 signature whose nonce is new to seen_nonces.log. Nginx, Caddy, and the Worker strip sensitive and X-Shield-* headers and turn Shield 5xx or timeouts into a plain 404, so nothing leaks to origin. The internal listener on :18071 lives only on artexpot-net and serves /internal/shield/status, Prometheus /metrics, and the HMAC-signed /internal/shield/s3-canary-hit bridge from artexpot-s3.",
+      "view": "shield-boundary",
+      "component": "shield-edge-listener"
+    },
+    {
       "id": "formal-verification",
-      "title": "Six TLA+ specs wired directly to production traces",
-      "body": "Six TLA+ specifications cover the session engine, canary handshake, and passive TLS listener plus the Shield policy, budget and session store, and WAF block sink (ShieldPolicy.tla, ShieldBudgetAndSession.tla, WafBlockSink.tla). specs/verify.sh runs 19 model checks: 6 exhaustive fixed models that pass and 13 buggy configurations that must reproduce their invariant violation. TraceRecorder captures JSONL transitions from production code, and everystate conform checks all six specs against live traces during cargo test.",
+      "title": "Six TLA+ specs and a gated release pipeline",
+      "body": "Six TLA+ specifications cover the session engine, canary handshake, and passive TLS listener plus the Shield policy, budget and session store, and WAF block sink. specs/verify.sh runs 19 everystate checks: 6 fixed models that pass and 13 buggy configurations that must reproduce their invariant violation. TraceRecorder captures JSONL transitions from production code, and everystate conform checks all six specs against live traces during cargo test alongside 56 Rust tests. CI adds 9 Worker tests, cargo audit --deny warnings, and live Compose, Nginx, and Caddy smoke tests, and a version tag drives release.yml to publish Linux and macOS tarballs, SHA256SUMS, and five GHCR images.",
       "view": "formal-verification",
       "component": "everystate"
     }
@@ -77,7 +84,7 @@
       {
         "id": "artexpot-s3",
         "name": "artexpot-s3",
-        "description": "<p>Read-only S3 decoy server in <code>crates/artexpot-s3/src/lib.rs</code>. Extracts SigV4/SigV2 access keys, serves <code>ListBuckets</code>, <code>ListObjectsV2</code>, <code>GET</code>, and <code>HEAD</code> (preserving real <code>Content-Length</code>), blocks all write verbs with 403, statelessly verifies <code>artexpot-shield</code>-minted canary access keys against the read-only <code>s3_canary.key</code>, and logs JSONL access telemetry.</p>",
+        "description": "<p>Read-only S3 decoy server in <code>crates/artexpot-s3/src/lib.rs</code>, listening on <code>:18090</code>. Extracts SigV4/SigV2 access keys, serves <code>ListBuckets</code>, <code>ListObjectsV2</code>, <code>GET</code>, and <code>HEAD</code> (preserving real <code>Content-Length</code>), blocks all write verbs with 403, and statelessly verifies <code>artexpot-shield</code>-minted canary access keys against the read-only <code>s3_canary.key</code>. On a <code>shield_hmac</code> hit it sends an async, fail-open, 250ms-bounded, domain-separated HMAC-SHA256 POST to <code>http://artexpot-shield:18071/internal/shield/s3-canary-hit</code>, so a slow or absent Shield never delays an S3 response.</p>",
         "icon": "bucket"
       },
       {
@@ -161,13 +168,13 @@
       {
         "id": "s3-access-log",
         "name": "s3_access.jsonl",
-        "description": "<p>Structured JSONL access log written by <code>artexpot-s3</code> via Axum <code>ConnectInfo&lt;SocketAddr&gt;</code> recording UTC timestamp, peer IP, HTTP method, path, status code, matched decoy credential source (<code>cred_src</code>, for example <code>shield_hmac:&lt;tag&gt;</code> for a Shield-minted key), and user agent.</p>",
+        "description": "<p>Structured JSONL access log written by <code>artexpot-s3</code> to <code>s3_access.jsonl</code>, recording UTC timestamp, peer IP, HTTP method, path, status code, and matched decoy credential source (<code>cred_src</code>, for example <code>shield_hmac:&lt;tag&gt;</code>). Bounded rotation moves the file to <code>.1</code> at <code>ARTEXPOT_MAX_LOG_BYTES</code> (default 10 MiB).</p>",
         "icon": "log"
       },
       {
         "id": "replay-cache",
         "name": "ReplayCache",
-        "description": "<p>Disk-backed 57-byte HMAC hello replay cache in <code>crates/artexpot-listener/src/lib.rs</code>. Persists header digests and expiry timestamps to <code>seen_hellos.log</code> with <code>sync_all()</code> and reloads unexpired entries on restart, upholding <code>HelloAcceptedAtMostOnce</code> in <code>specs/TlsListener.tla</code>.</p>",
+        "description": "<p>Disk-backed 57-byte HMAC hello replay cache in <code>crates/artexpot-listener/src/lib.rs</code>. Persists header digests and expiry timestamps to <code>seen_hellos.log</code> with <code>sync_all()</code>, reloads unexpired entries on restart, and compacts expired entries under flock, upholding <code>HelloAcceptedAtMostOnce</code> across restarts.</p>",
         "icon": "cache"
       },
       {
@@ -185,7 +192,7 @@
       {
         "id": "tla-specs",
         "name": "TLA+ Specs (specs/)",
-        "description": "<p>Six formal models: three core specs (<code>SessionServer.tla</code>, <code>CanaryHandshake.tla</code>, <code>TlsListener.tla</code>) and three Shield specs (<code>ShieldPolicy.tla</code>, <code>ShieldBudgetAndSession.tla</code>, <code>WafBlockSink.tla</code>). <code>specs/verify.sh</code> runs 19 checks: 6 passing fixed configs and 13 buggy configs that must reproduce their invariant violation.</p>",
+        "description": "<p>Six TLA+ specifications in <code>specs/</code>: <code>SessionEngine.tla</code>, <code>CanaryHandshake.tla</code>, <code>TlsListener.tla</code>, <code>ShieldPolicy.tla</code>, <code>ShieldBudgetAndSession.tla</code>, and <code>WafBlockSink.tla</code>. <code>specs/verify.sh</code> runs 19 everystate checks: 6 fixed models that pass and 13 buggy configurations that must reproduce their invariant violation.</p>",
         "icon": "code"
       },
       {
@@ -203,13 +210,13 @@
       {
         "id": "artexpot-shield",
         "name": "artexpot-shield",
-        "description": "<p>Observe-by-default defensive web deception engine in <code>crates/artexpot-shield/</code>. <code>ShieldEngine</code> combines <code>ConfigManager</code>, <code>RouteClassifier</code>, <code>DecoySessionStore</code>, <code>SensorAssets</code>, <code>DecoyMaze</code>, and <code>BlockCoordinator</code>, and serves the <code>/internal/shield/check</code> ext_authz endpoint and <code>/internal/shield/status</code>. Modes are observe, enforce, and off (emergency pause). It never intercepts real routes, <code>/.well-known/*</code>, <code>/robots.txt</code>, writes, or verified crawlers.</p>",
+        "description": "<p>Observe-by-default defensive web deception engine in <code>crates/artexpot-shield/</code>. <code>ShieldEngine</code> combines <code>ConfigManager</code>, <code>RouteClassifier</code>, <code>DecoySessionStore</code>, <code>SensorAssets</code>, <code>DecoyMaze</code>, and <code>BlockCoordinator</code> behind two routers: <code>edge_router</code> on <code>:18070</code> and <code>internal_router</code> on <code>:18071</code>. Modes are observe, enforce, and off (emergency pause), owned by <code>policy.json</code>. <code>shield.json</code> hot-reloads on SIGHUP or an mtime change, preserves the <code>policy.json</code> mode and paused state, and keeps the <code>LastKnownGoodConfig</code> when a new file is invalid or oversized. It never intercepts real routes, <code>/.well-known/*</code>, <code>/robots.txt</code>, writes, or verified crawlers.</p>",
         "icon": "shield"
       },
       {
         "id": "edge-adapters",
         "name": "Edge Adapters (deploy/shield/)",
-        "description": "<p>Hardened reverse-proxy adapters in <code>deploy/shield/</code>: a fail-open Cloudflare Worker that strips sensitive headers and bodies before forwarding decoy routes, Caddy <code>forward_auth</code>, and Nginx <code>auth_request</code>. Only exact decoy paths, the Watch sensor, and <code>journeyPrefix/*</code> reach <code>artexpot-shield</code>.</p>",
+        "description": "<p>Hardened reverse-proxy adapters in <code>deploy/shield/</code>: <code>nginx.conf</code>, <code>caddy.conf</code>, and <code>cloudflare-worker.mjs</code> (9 <code>node --test</code> cases). They forward only exact decoy paths, <code>/__shield/*</code>, and the <code>/internal/shield/check</code> ext_authz call to <code>:18070</code>, strip cookies, authorization, API keys, and every client-supplied <code>X-Shield-*</code> header, and degrade Shield 5xx or timeouts on decoy routes to a plain 404 (<code>X-Robots-Tag: noindex, nofollow</code>) so decoy paths never reach origin. The Worker can sign each request with Web Crypto HMAC-SHA256 plus a timestamp and nonce.</p>",
         "icon": "cdn"
       },
       {
@@ -239,7 +246,7 @@
       {
         "id": "block-coordinator",
         "name": "BlockCoordinator",
-        "description": "<p>Fail-open block coordinator in <code>crates/artexpot-shield/src/sink.rs</code> over <code>NoopSink</code>, flock-backed <code>LocalBlockSink</code> with bounded TTL, and <code>WebhookBlockSink</code> (HMAC-SHA256 signed upsert and delete with a bounded API budget and durable TTL reconciliation). Adapter or WAF failure never blocks traffic (<code>WafBlockSink.tla</code>).</p>",
+        "description": "<p>Fail-open block coordinator in <code>crates/artexpot-shield/src/sink.rs</code> over <code>NoopSink</code>, flock-backed <code>LocalBlockSink</code> with bounded TTL, and <code>WebhookBlockSink</code>: HMAC-SHA256 signed upsert and delete over HTTPS (rustls with webpki-roots) with a bounded API budget and durable TTL reconciliation. Adapter or WAF failure never blocks traffic (<code>WafBlockSink.tla</code>).</p>",
         "icon": "webhook"
       },
       {
@@ -257,8 +264,32 @@
       {
         "id": "canary-key",
         "name": "artexpot-shield-canary (ro)",
-        "description": "<p>Read-only mount of the <code>artexpot-shield-canary</code> volume at <code>/run/artexpot-canary</code>. <code>artexpot-s3</code> loads the 32-byte <code>s3_canary.key</code> and verifies Shield-minted access keys statelessly, without calling <code>artexpot-shield</code> on the hot path.</p>",
+        "description": "<p>Read-only mount of the <code>artexpot-shield-canary</code> volume at <code>/run/artexpot-canary</code>. <code>artexpot-s3</code> loads the 32-byte <code>s3_canary.key</code> to verify Shield-minted access keys statelessly and to sign its escalation POST with a separate HMAC-SHA256 domain, so one key never produces interchangeable signatures.</p>",
         "icon": "key"
+      },
+      {
+        "id": "shield-edge-listener",
+        "name": "Edge listener :18070",
+        "description": "<p><code>edge_router</code> in <code>crates/artexpot-shield/src/http.rs</code>, the only Shield port published by <code>compose.yaml</code>. Serves <code>/__shield/*</code>, exact decoys, and <code>/internal/shield/check</code>, and answers 404 for <code>/internal/shield/status</code>, <code>/internal/shield/s3-canary-hit</code>, and <code>/metrics</code>. <code>X-Forwarded-For</code>, <code>X-Real-IP</code>, and <code>X-Shield-Verified-Bot</code> count only when the TCP peer is inside <code>trusted_proxies</code> CIDRs, or when an optional Edge HMAC-SHA256 signature verifies with a fresh nonce.</p>",
+        "icon": "gateway"
+      },
+      {
+        "id": "shield-internal-listener",
+        "name": "Internal listener :18071",
+        "description": "<p><code>internal_router</code> on <code>--internal-listen</code>, reachable only on the <code>artexpot-net</code> bridge. Serves <code>/internal/shield/status</code> and Prometheus <code>/metrics</code> (loopback or constant-time bearer token) and <code>/internal/shield/s3-canary-hit</code>, which requires the domain-separated HMAC-SHA256 signature from <code>artexpot-s3</code> and increments <code>artexpot_shield_s3_canary_escalations_total</code> on escalation.</p>",
+        "icon": "lock"
+      },
+      {
+        "id": "nonce-log",
+        "name": "seen_nonces.log",
+        "description": "<p>Durable Edge HMAC replay defense in <code>crates/artexpot-shield/src/store.rs</code>. Every accepted edge nonce is written with <code>sync_all()</code> under flock and reloaded on restart, so a captured signed request cannot be replayed; flock-guarded compaction drops entries outside the retention window. Rejections increment <code>artexpot_shield_edge_auth_rejected_total</code>.</p>",
+        "icon": "log"
+      },
+      {
+        "id": "ci-release",
+        "name": "CI and release.yml",
+        "description": "<p><code>.github/workflows/ci.yml</code> runs four jobs on every push: formal verification plus the walkthrough checksum, Clippy with 56 Rust tests, live 6-spec <code>everystate conform</code>, and 9 Worker tests, <code>cargo audit --deny warnings</code>, and a live Compose stack with containerized Nginx and Caddy smoke tests. A version tag drives <code>release.yml</code>: Linux and macOS tarballs, <code>SHA256SUMS</code>, and five GHCR images.</p>",
+        "icon": "pipeline"
       }
     ],
     "views": [
@@ -404,7 +435,7 @@
         "connectors": [
           {
             "id": "ov-1",
-            "description": "HTTP decoy/v2",
+            "description": "HTTP :18080",
             "color": "slate",
             "anchors": [
               {
@@ -423,7 +454,7 @@
           },
           {
             "id": "ov-2",
-            "description": "S3 GET/HEAD",
+            "description": "S3 :18090",
             "color": "slate",
             "anchors": [
               {
@@ -442,7 +473,7 @@
           },
           {
             "id": "ov-3",
-            "description": "TLS 1.2+",
+            "description": "TLS :62311",
             "color": "slate",
             "anchors": [
               {
@@ -461,7 +492,7 @@
           },
           {
             "id": "ov-6",
-            "description": "edge decoy paths",
+            "description": "edge :18070",
             "color": "slate",
             "anchors": [
               {
@@ -1125,6 +1156,14 @@
               "y": -11
             },
             "labelHeight": 80
+          },
+          {
+            "id": "shield-internal-listener",
+            "tile": {
+              "x": 9,
+              "y": -20
+            },
+            "labelHeight": 80
           }
         ],
         "rectangles": [
@@ -1186,6 +1225,18 @@
             "to": {
               "x": -5,
               "y": -7
+            }
+          },
+          {
+            "id": "shield",
+            "color": "color6",
+            "from": {
+              "x": 6,
+              "y": -23
+            },
+            "to": {
+              "x": 13,
+              "y": -16
             }
           }
         ],
@@ -1284,6 +1335,25 @@
                 }
               }
             ]
+          },
+          {
+            "id": "s3-6",
+            "description": "signed POST, 250ms",
+            "color": "slate",
+            "anchors": [
+              {
+                "id": "s3-6:0",
+                "ref": {
+                  "item": "artexpot-s3"
+                }
+              },
+              {
+                "id": "s3-6:1",
+                "ref": {
+                  "item": "shield-internal-listener"
+                }
+              }
+            ]
           }
         ],
         "textBoxes": [
@@ -1334,6 +1404,16 @@
               "y": -8
             },
             "content": "Shield Canary Key",
+            "fontSize": 0.6,
+            "orientation": "X"
+          },
+          {
+            "id": "shield-label",
+            "tile": {
+              "x": 7,
+              "y": -17
+            },
+            "content": "artexpot-net only",
             "fontSize": 0.6,
             "orientation": "X"
           }
@@ -1670,7 +1750,7 @@
           },
           {
             "id": "sh-2",
-            "description": "forward / ext_authz",
+            "description": "ext_authz :18070",
             "color": "slate",
             "anchors": [
               {
@@ -1836,6 +1916,303 @@
         ]
       },
       {
+        "id": "shield-boundary",
+        "name": "Shield Trust Boundary",
+        "items": [
+          {
+            "id": "probes",
+            "tile": {
+              "x": 0,
+              "y": -3
+            },
+            "labelHeight": 80
+          },
+          {
+            "id": "edge-adapters",
+            "tile": {
+              "x": 0,
+              "y": -10
+            },
+            "labelHeight": 80
+          },
+          {
+            "id": "shield-edge-listener",
+            "tile": {
+              "x": 0,
+              "y": -18
+            },
+            "labelHeight": 80
+          },
+          {
+            "id": "artexpot-shield",
+            "tile": {
+              "x": 6,
+              "y": -18
+            },
+            "labelHeight": 80
+          },
+          {
+            "id": "shield-internal-listener",
+            "tile": {
+              "x": 12,
+              "y": -18
+            },
+            "labelHeight": 80
+          },
+          {
+            "id": "nonce-log",
+            "tile": {
+              "x": 0,
+              "y": -27
+            },
+            "labelHeight": 80
+          },
+          {
+            "id": "block-coordinator",
+            "tile": {
+              "x": 6,
+              "y": -27
+            },
+            "labelHeight": 80
+          },
+          {
+            "id": "artexpot-s3",
+            "tile": {
+              "x": 12,
+              "y": -27
+            },
+            "labelHeight": 80
+          }
+        ],
+        "rectangles": [
+          {
+            "id": "edge",
+            "color": "color4",
+            "from": {
+              "x": -2,
+              "y": -12
+            },
+            "to": {
+              "x": 3,
+              "y": 1
+            }
+          },
+          {
+            "id": "shield",
+            "color": "color1",
+            "from": {
+              "x": -9,
+              "y": -21
+            },
+            "to": {
+              "x": 8,
+              "y": -15
+            }
+          },
+          {
+            "id": "net",
+            "color": "color6",
+            "from": {
+              "x": 10,
+              "y": -31
+            },
+            "to": {
+              "x": 18,
+              "y": -15
+            }
+          },
+          {
+            "id": "state",
+            "color": "color7",
+            "from": {
+              "x": -9,
+              "y": -31
+            },
+            "to": {
+              "x": 8,
+              "y": -24
+            }
+          }
+        ],
+        "connectors": [
+          {
+            "id": "tb-1",
+            "description": "strip X-Shield-*",
+            "color": "slate",
+            "anchors": [
+              {
+                "id": "tb-1:0",
+                "ref": {
+                  "item": "probes"
+                }
+              },
+              {
+                "id": "tb-1:1",
+                "ref": {
+                  "item": "edge-adapters"
+                }
+              }
+            ]
+          },
+          {
+            "id": "tb-2",
+            "description": "HMAC + nonce",
+            "color": "slate",
+            "anchors": [
+              {
+                "id": "tb-2:0",
+                "ref": {
+                  "item": "edge-adapters"
+                }
+              },
+              {
+                "id": "tb-2:1",
+                "ref": {
+                  "item": "shield-edge-listener"
+                }
+              }
+            ]
+          },
+          {
+            "id": "tb-3",
+            "description": "replay check",
+            "color": "slate",
+            "anchors": [
+              {
+                "id": "tb-3:0",
+                "ref": {
+                  "item": "shield-edge-listener"
+                }
+              },
+              {
+                "id": "tb-3:1",
+                "ref": {
+                  "item": "nonce-log"
+                }
+              }
+            ]
+          },
+          {
+            "id": "tb-4",
+            "description": "trusted_proxies",
+            "color": "slate",
+            "anchors": [
+              {
+                "id": "tb-4:0",
+                "ref": {
+                  "item": "shield-edge-listener"
+                }
+              },
+              {
+                "id": "tb-4:1",
+                "ref": {
+                  "item": "artexpot-shield"
+                }
+              }
+            ]
+          },
+          {
+            "id": "tb-5",
+            "description": "HTTPS webhook",
+            "color": "slate",
+            "anchors": [
+              {
+                "id": "tb-5:0",
+                "ref": {
+                  "item": "artexpot-shield"
+                }
+              },
+              {
+                "id": "tb-5:1",
+                "ref": {
+                  "item": "block-coordinator"
+                }
+              }
+            ]
+          },
+          {
+            "id": "tb-6",
+            "description": "signed canary hit",
+            "color": "slate",
+            "anchors": [
+              {
+                "id": "tb-6:0",
+                "ref": {
+                  "item": "artexpot-s3"
+                }
+              },
+              {
+                "id": "tb-6:1",
+                "ref": {
+                  "item": "shield-internal-listener"
+                }
+              }
+            ]
+          },
+          {
+            "id": "tb-7",
+            "description": "escalate 403",
+            "color": "slate",
+            "anchors": [
+              {
+                "id": "tb-7:0",
+                "ref": {
+                  "item": "shield-internal-listener"
+                }
+              },
+              {
+                "id": "tb-7:1",
+                "ref": {
+                  "item": "artexpot-shield"
+                }
+              }
+            ]
+          }
+        ],
+        "textBoxes": [
+          {
+            "id": "edge-label",
+            "tile": {
+              "x": -1,
+              "y": 0
+            },
+            "content": "Edge Adapters",
+            "fontSize": 0.6,
+            "orientation": "X"
+          },
+          {
+            "id": "shield-label",
+            "tile": {
+              "x": -8,
+              "y": -16
+            },
+            "content": "Public Edge",
+            "fontSize": 0.6,
+            "orientation": "X"
+          },
+          {
+            "id": "net-label",
+            "tile": {
+              "x": 13,
+              "y": -22
+            },
+            "content": "artexpot-net",
+            "fontSize": 0.6,
+            "orientation": "X"
+          },
+          {
+            "id": "state-label",
+            "tile": {
+              "x": -8,
+              "y": -25
+            },
+            "content": "Durable State",
+            "fontSize": 0.6,
+            "orientation": "X"
+          }
+        ]
+      },
+      {
         "id": "formal-verification",
         "name": "Formal Verification & Conformance",
         "items": [
@@ -1886,6 +2263,14 @@
               "y": -19
             },
             "labelHeight": 80
+          },
+          {
+            "id": "ci-release",
+            "tile": {
+              "x": 8,
+              "y": -19
+            },
+            "labelHeight": 80
           }
         ],
         "rectangles": [
@@ -1922,6 +2307,18 @@
             },
             "to": {
               "x": 3,
+              "y": -15
+            }
+          },
+          {
+            "id": "release",
+            "color": "color3",
+            "from": {
+              "x": 6,
+              "y": -21
+            },
+            "to": {
+              "x": 12,
               "y": -15
             }
           }
@@ -2021,6 +2418,25 @@
                 }
               }
             ]
+          },
+          {
+            "id": "fv-6",
+            "description": "gates release",
+            "color": "slate",
+            "anchors": [
+              {
+                "id": "fv-6:0",
+                "ref": {
+                  "item": "everystate"
+                }
+              },
+              {
+                "id": "fv-6:1",
+                "ref": {
+                  "item": "ci-release"
+                }
+              }
+            ]
           }
         ],
         "textBoxes": [
@@ -2051,6 +2467,16 @@
               "y": -16
             },
             "content": "Model Checker",
+            "fontSize": 0.6,
+            "orientation": "X"
+          },
+          {
+            "id": "release-label",
+            "tile": {
+              "x": 7,
+              "y": -16
+            },
+            "content": "CI & Release",
             "fontSize": 0.6,
             "orientation": "X"
           }
