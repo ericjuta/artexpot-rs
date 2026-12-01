@@ -1,12 +1,12 @@
 {
   "version": "",
   "title": "artexpot-rs defensive architecture",
-  "description": "Formally verified, defensive-only Rust rewrite of honeypot telemetry, decoy S3 storage, and passive TLS tarpit infrastructure from NebuSec/ArtexPot.",
+  "description": "Formally verified, defensive-only Rust rewrite of honeypot telemetry, decoy S3 storage, passive TLS tarpit, and observe-by-default web deception infrastructure from NebuSec/ArtexPot.",
   "items": [
     {
       "id": "probes",
       "name": "Inbound Probes",
-      "description": "<p>Untrusted network peers probing the HTTP callback endpoint, decoy S3 object store, or passive TLS tarpit. Every surface treats inbound bytes as untrusted telemetry and never returns executable code or remote commands.</p>",
+      "description": "<p>Untrusted network peers probing the HTTP callback endpoint, decoy S3 object store, passive TLS tarpit, or the web paths that <code>artexpot-shield</code> watches at the edge. Every surface treats inbound bytes as untrusted telemetry and never returns executable code or remote commands.</p>",
       "icon": "globe"
     },
     {
@@ -24,7 +24,7 @@
     {
       "id": "artexpot-s3",
       "name": "artexpot-s3",
-      "description": "<p>Read-only S3 decoy server in <code>crates/artexpot-s3/src/lib.rs</code>. Extracts SigV4/SigV2 access keys, serves <code>ListBuckets</code>, <code>ListObjectsV2</code>, <code>GET</code>, and <code>HEAD</code> (preserving real <code>Content-Length</code>), blocks all write verbs with 403, and logs JSONL access telemetry.</p>",
+      "description": "<p>Read-only S3 decoy server in <code>crates/artexpot-s3/src/lib.rs</code>. Extracts SigV4/SigV2 access keys, serves <code>ListBuckets</code>, <code>ListObjectsV2</code>, <code>GET</code>, and <code>HEAD</code> (preserving real <code>Content-Length</code>), blocks all write verbs with 403, statelessly verifies <code>artexpot-shield</code>-minted canary access keys against the read-only <code>s3_canary.key</code>, and logs JSONL access telemetry.</p>",
       "icon": "bucket"
     },
     {
@@ -36,7 +36,7 @@
     {
       "id": "artexpot-ctl",
       "name": "artexpot-ctl",
-      "description": "<p>Operator CLI in <code>crates/artexpot-ctl/src/main.rs</code> providing <code>keygen</code>, <code>init</code>, <code>register</code>, <code>unregister</code>, <code>list</code>, <code>timeline</code>, and loopback <code>selftest</code>. Shares the same POSIX <code>flock</code> lock file as <code>artexpot-server</code>.</p>",
+      "description": "<p>Operator CLI in <code>crates/artexpot-ctl/src/main.rs</code> providing <code>keygen</code>, <code>init</code>, <code>register</code>, <code>unregister</code>, <code>list</code>, <code>timeline</code>, loopback <code>selftest</code>, and <code>shield</code> subcommands (<code>status</code>, <code>mode</code>, <code>preview-route</code>, <code>activity</code>, <code>unblock</code>, <code>selftest</code>). Shares the same POSIX <code>flock</code> lock files as <code>artexpot-server</code> and <code>artexpot-shield</code>.</p>",
       "icon": "desktop"
     },
     {
@@ -108,7 +108,7 @@
     {
       "id": "s3-access-log",
       "name": "s3_access.jsonl",
-      "description": "<p>Structured JSONL access log written by <code>artexpot-s3</code> via Axum <code>ConnectInfo&lt;SocketAddr&gt;</code> recording UTC timestamp, peer IP, HTTP method, path, status code, matched decoy credential source (<code>cred_src</code>), and user agent.</p>",
+      "description": "<p>Structured JSONL access log written by <code>artexpot-s3</code> via Axum <code>ConnectInfo&lt;SocketAddr&gt;</code> recording UTC timestamp, peer IP, HTTP method, path, status code, matched decoy credential source (<code>cred_src</code>, for example <code>shield_hmac:&lt;tag&gt;</code> for a Shield-minted key), and user agent.</p>",
       "icon": "log"
     },
     {
@@ -132,20 +132,80 @@
     {
       "id": "tla-specs",
       "name": "TLA+ Specs (specs/)",
-      "description": "<p>Three formal models (<code>SessionServer.tla</code>, <code>CanaryHandshake.tla</code>, <code>TlsListener.tla</code>) plus 3 passing fixed configs and 6 buggy configs reproducing upstream concurrency and persistence defects in <code>specs/verify.sh</code>.</p>",
+      "description": "<p>Six formal models: three core specs (<code>SessionServer.tla</code>, <code>CanaryHandshake.tla</code>, <code>TlsListener.tla</code>) and three Shield specs (<code>ShieldPolicy.tla</code>, <code>ShieldBudgetAndSession.tla</code>, <code>WafBlockSink.tla</code>). <code>specs/verify.sh</code> runs 19 checks: 6 passing fixed configs and 13 buggy configs that must reproduce their invariant violation.</p>",
       "icon": "code"
     },
     {
       "id": "trace-recorder",
       "name": "TraceRecorder",
-      "description": "<p>Production JSONL trace recorder in <code>crates/artexpot-proto/src/trace.rs</code> wired directly into <code>StateStore</code>, <code>SessionEngine</code>, <code>ReplayCache</code>, and <code>GuardedTranscript</code> with zero test-side action stubs.</p>",
+      "description": "<p>Production JSONL trace recorder in <code>crates/artexpot-proto/src/trace.rs</code> wired directly into <code>StateStore</code>, <code>SessionEngine</code>, <code>ReplayCache</code>, <code>GuardedTranscript</code>, and the <code>artexpot-shield</code> <code>ConfigManager</code>, <code>ShieldEngine</code>, <code>DecoySessionStore</code>, and block sinks, with zero test-side action stubs.</p>",
       "icon": "storage"
     },
     {
       "id": "everystate",
       "name": "everystate CLI",
-      "description": "<p>Exhaustive TLA+ model checker and trace conformance verifier invoked by <code>sh specs/verify.sh</code> (9/9 expected verdicts) and <code>crates/artexpot-ctl/tests/conformance.rs</code> (<code>everystate conform</code> against all three fixed TLA+ specs).</p>",
+      "description": "<p>Exhaustive TLA+ model checker and trace conformance verifier invoked by <code>sh specs/verify.sh</code> (19/19 expected verdicts) and <code>crates/artexpot-ctl/tests/conformance.rs</code> (<code>everystate conform</code> against all six fixed TLA+ specs during <code>cargo test</code>).</p>",
       "icon": "pipeline"
+    },
+    {
+      "id": "artexpot-shield",
+      "name": "artexpot-shield",
+      "icon": "shield",
+      "description": "<p>Observe-by-default defensive web deception engine in <code>crates/artexpot-shield/</code>. <code>ShieldEngine</code> combines <code>ConfigManager</code>, <code>RouteClassifier</code>, <code>DecoySessionStore</code>, <code>SensorAssets</code>, <code>DecoyMaze</code>, and <code>BlockCoordinator</code>, and serves the <code>/internal/shield/check</code> ext_authz endpoint and <code>/internal/shield/status</code>. Modes are observe, enforce, and off (emergency pause). It never intercepts real routes, <code>/.well-known/*</code>, <code>/robots.txt</code>, writes, or verified crawlers.</p>"
+    },
+    {
+      "id": "edge-adapters",
+      "name": "Edge Adapters (deploy/shield/)",
+      "icon": "cdn",
+      "description": "<p>Hardened reverse-proxy adapters in <code>deploy/shield/</code>: a fail-open Cloudflare Worker that strips sensitive headers and bodies before forwarding decoy routes, Caddy <code>forward_auth</code>, and Nginx <code>auth_request</code>. Only exact decoy paths, the Watch sensor, and <code>journeyPrefix/*</code> reach <code>artexpot-shield</code>.</p>"
+    },
+    {
+      "id": "route-classifier",
+      "name": "RouteClassifier",
+      "icon": "router",
+      "description": "<p>Pure, deterministic URL canonicalizer and route classifier in <code>crates/artexpot-shield/src/classifier.rs</code>. Real pages, writes, <code>/.well-known/*</code>, and ingress-verified bots always pass through (<code>RealRoutesNeverDiverted</code>); percent-encoded traversal, dot segments, and control characters are rejected before probe matching.</p>"
+    },
+    {
+      "id": "watch-sensor",
+      "name": "Watch Sensor + .js.map",
+      "icon": "browser",
+      "description": "<p>Mode 1 async <code>&lt;script&gt;</code> Watch sensor in <code>crates/artexpot-shield/src/sensor.rs</code> with a deterministic SHA-384 SRI hash, a POST beacon, and a paired synthetic honey <code>watch.js.map</code> source map that acts as a decoy lead.</p>"
+    },
+    {
+      "id": "decoy-maze",
+      "name": "DecoyMaze (HMAC)",
+      "icon": "cluster",
+      "description": "<p>Deterministic HMAC-SHA256 seeded synthetic decoy maze in <code>crates/artexpot-shield/src/maze.rs</code>. No hot-path LLM calls, inference keys, or origin secrets. Embeds per-visitor HMAC-minted S3 canary credentials and <code>journeyPrefix/*</code> leads.</p>"
+    },
+    {
+      "id": "session-store",
+      "name": "DecoySessionStore (flock)",
+      "icon": "database",
+      "description": "<p>Flock-backed decoy session store in <code>crates/artexpot-shield/src/store.rs</code> with per-source RPM budgets, bounded session cardinality, a disk-persisted edge nonce cache, and <code>shield_events.jsonl</code> telemetry (<code>ShieldBudgetAndSession.tla</code>).</p>"
+    },
+    {
+      "id": "block-coordinator",
+      "name": "BlockCoordinator",
+      "icon": "webhook",
+      "description": "<p>Fail-open block coordinator in <code>crates/artexpot-shield/src/sink.rs</code> over <code>NoopSink</code>, flock-backed <code>LocalBlockSink</code> with bounded TTL, and <code>WebhookBlockSink</code> (HMAC-SHA256 signed upsert and delete with a bounded API budget and durable TTL reconciliation). Adapter or WAF failure never blocks traffic (<code>WafBlockSink.tla</code>).</p>"
+    },
+    {
+      "id": "artexpot-state",
+      "name": "artexpot-state volume",
+      "icon": "vault",
+      "description": "<p>Named volume holding the server RSA and DH private keys, registrations, session queues, and the <code>flock</code> lock file. Mounted only by <code>artexpot-server</code>, the init job, and <code>artexpot-ctl</code>; <code>artexpot-shield</code>, <code>artexpot-s3</code>, and <code>artexpot-listener</code> never mount it.</p>"
+    },
+    {
+      "id": "shield-volumes",
+      "name": "Shield volumes",
+      "icon": "storage",
+      "description": "<p>Compartmented <code>artexpot-shield-state</code> (policy, sessions, nonces, blocks, events) and <code>artexpot-shield-canary</code> (the 32-byte <code>s3_canary.key</code>) volumes. <code>artexpot-s3</code> mounts only the canary volume, read-only.</p>"
+    },
+    {
+      "id": "canary-key",
+      "name": "artexpot-shield-canary (ro)",
+      "icon": "key",
+      "description": "<p>Read-only mount of the <code>artexpot-shield-canary</code> volume at <code>/run/artexpot-canary</code>. <code>artexpot-s3</code> loads the 32-byte <code>s3_canary.key</code> and verifies Shield-minted access keys statelessly, without calling <code>artexpot-shield</code> on the hot path.</p>"
     }
   ],
   "views": [
@@ -186,6 +246,22 @@
           "labelHeight": 80
         },
         {
+          "id": "artexpot-shield",
+          "tile": {
+            "x": 8,
+            "y": -12
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-ctl",
+          "tile": {
+            "x": 14,
+            "y": -12
+          },
+          "labelHeight": 80
+        },
+        {
           "id": "artexpot-proto",
           "tile": {
             "x": -4,
@@ -194,9 +270,17 @@
           "labelHeight": 80
         },
         {
-          "id": "artexpot-ctl",
+          "id": "artexpot-state",
           "tile": {
-            "x": 3,
+            "x": 4,
+            "y": -20
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "shield-volumes",
+          "tile": {
+            "x": 8,
             "y": -20
           },
           "labelHeight": 80
@@ -223,7 +307,19 @@
             "y": -14
           },
           "to": {
-            "x": 6,
+            "x": 10,
+            "y": -8
+          }
+        },
+        {
+          "id": "operator",
+          "color": "color3",
+          "from": {
+            "x": 12,
+            "y": -14
+          },
+          "to": {
+            "x": 17,
             "y": -8
           }
         },
@@ -240,14 +336,14 @@
           }
         },
         {
-          "id": "operator",
-          "color": "color3",
+          "id": "volumes",
+          "color": "color7",
           "from": {
             "x": 1,
             "y": -22
           },
           "to": {
-            "x": 6,
+            "x": 11,
             "y": -16
           }
         }
@@ -311,6 +407,25 @@
           ]
         },
         {
+          "id": "ov-6",
+          "description": "edge decoy paths",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ov-6:0",
+              "ref": {
+                "item": "probes"
+              }
+            },
+            {
+              "id": "ov-6:1",
+              "ref": {
+                "item": "artexpot-shield"
+              }
+            }
+          ]
+        },
+        {
           "id": "ov-4",
           "description": "0x01 / 0x02",
           "color": "slate",
@@ -330,10 +445,47 @@
           ]
         },
         {
-          "id": "ov-5",
-          "description": "flock CLI",
+          "id": "ov-7",
+          "description": "flock state",
           "color": "slate",
-          "style": "DASHED",
+          "anchors": [
+            {
+              "id": "ov-7:0",
+              "ref": {
+                "item": "artexpot-proto"
+              }
+            },
+            {
+              "id": "ov-7:1",
+              "ref": {
+                "item": "artexpot-state"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ov-8",
+          "description": "own volumes",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ov-8:0",
+              "ref": {
+                "item": "artexpot-shield"
+              }
+            },
+            {
+              "id": "ov-8:1",
+              "ref": {
+                "item": "shield-volumes"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ov-5",
+          "description": "shield CLI",
+          "color": "slate",
           "anchors": [
             {
               "id": "ov-5:0",
@@ -344,10 +496,11 @@
             {
               "id": "ov-5:1",
               "ref": {
-                "item": "artexpot-proto"
+                "item": "artexpot-shield"
               }
             }
-          ]
+          ],
+          "style": "DASHED"
         }
       ],
       "textBoxes": [
@@ -372,6 +525,16 @@
           "orientation": "X"
         },
         {
+          "id": "operator-label",
+          "tile": {
+            "x": 13,
+            "y": -9
+          },
+          "content": "Operator CLI",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
           "id": "core-label",
           "tile": {
             "x": -5,
@@ -382,12 +545,12 @@
           "orientation": "X"
         },
         {
-          "id": "operator-label",
+          "id": "volumes-label",
           "tile": {
             "x": 2,
             "y": -17
           },
-          "content": "Operator CLI",
+          "content": "Compartmented Volumes",
           "fontSize": 0.6,
           "orientation": "X"
         }
@@ -901,6 +1064,14 @@
             "y": -11
           },
           "labelHeight": 80
+        },
+        {
+          "id": "canary-key",
+          "tile": {
+            "x": -7,
+            "y": -11
+          },
+          "labelHeight": 80
         }
       ],
       "rectangles": [
@@ -951,6 +1122,18 @@
             "x": 12,
             "y": -7
           }
+        },
+        {
+          "id": "canary",
+          "color": "color2",
+          "from": {
+            "x": -11,
+            "y": -13
+          },
+          "to": {
+            "x": -5,
+            "y": -7
+          }
         }
       ],
       "connectors": [
@@ -969,6 +1152,25 @@
               "id": "s3-1:1",
               "ref": {
                 "item": "artexpot-s3"
+              }
+            }
+          ]
+        },
+        {
+          "id": "s3-5",
+          "description": "HMAC verify",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "s3-5:0",
+              "ref": {
+                "item": "artexpot-s3"
+              }
+            },
+            {
+              "id": "s3-5:1",
+              "ref": {
+                "item": "canary-key"
               }
             }
           ]
@@ -1013,7 +1215,7 @@
         },
         {
           "id": "s3-4",
-          "description": "JSONL log",
+          "description": "cred_src",
           "color": "slate",
           "anchors": [
             {
@@ -1069,6 +1271,16 @@
             "y": -8
           },
           "content": "Access Telemetry",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "canary-label",
+          "tile": {
+            "x": -10,
+            "y": -8
+          },
+          "content": "Shield Canary Key",
           "fontSize": 0.6,
           "orientation": "X"
         }
@@ -1269,6 +1481,308 @@
       ]
     },
     {
+      "id": "shield",
+      "name": "artexpot-shield Web Deception",
+      "items": [
+        {
+          "id": "probes",
+          "tile": {
+            "x": 0,
+            "y": -3
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "edge-adapters",
+          "tile": {
+            "x": 0,
+            "y": -10
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-shield",
+          "tile": {
+            "x": 0,
+            "y": -18
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "route-classifier",
+          "tile": {
+            "x": 6,
+            "y": -18
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "watch-sensor",
+          "tile": {
+            "x": -6,
+            "y": -25
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "decoy-maze",
+          "tile": {
+            "x": 0,
+            "y": -25
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "block-coordinator",
+          "tile": {
+            "x": 6,
+            "y": -25
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "session-store",
+          "tile": {
+            "x": 0,
+            "y": -34
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "shield-volumes",
+          "tile": {
+            "x": 6,
+            "y": -34
+          },
+          "labelHeight": 80
+        }
+      ],
+      "connectors": [
+        {
+          "id": "sh-1",
+          "description": "decoy paths only",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "sh-1:0",
+              "ref": {
+                "item": "probes"
+              }
+            },
+            {
+              "id": "sh-1:1",
+              "ref": {
+                "item": "edge-adapters"
+              }
+            }
+          ]
+        },
+        {
+          "id": "sh-2",
+          "description": "forward / ext_authz",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "sh-2:0",
+              "ref": {
+                "item": "edge-adapters"
+              }
+            },
+            {
+              "id": "sh-2:1",
+              "ref": {
+                "item": "artexpot-shield"
+              }
+            }
+          ]
+        },
+        {
+          "id": "sh-3",
+          "description": "classify",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "sh-3:0",
+              "ref": {
+                "item": "artexpot-shield"
+              }
+            },
+            {
+              "id": "sh-3:1",
+              "ref": {
+                "item": "route-classifier"
+              }
+            }
+          ]
+        },
+        {
+          "id": "sh-4",
+          "description": "SRI + .js.map",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "sh-4:0",
+              "ref": {
+                "item": "artexpot-shield"
+              }
+            },
+            {
+              "id": "sh-4:1",
+              "ref": {
+                "item": "watch-sensor"
+              }
+            }
+          ]
+        },
+        {
+          "id": "sh-5",
+          "description": "two-step trap",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "sh-5:0",
+              "ref": {
+                "item": "artexpot-shield"
+              }
+            },
+            {
+              "id": "sh-5:1",
+              "ref": {
+                "item": "decoy-maze"
+              }
+            }
+          ]
+        },
+        {
+          "id": "sh-6",
+          "description": "fail-open block",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "sh-6:0",
+              "ref": {
+                "item": "artexpot-shield"
+              }
+            },
+            {
+              "id": "sh-6:1",
+              "ref": {
+                "item": "block-coordinator"
+              }
+            }
+          ]
+        },
+        {
+          "id": "sh-7",
+          "description": "budgets",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "sh-7:0",
+              "ref": {
+                "item": "decoy-maze"
+              }
+            },
+            {
+              "id": "sh-7:1",
+              "ref": {
+                "item": "session-store"
+              }
+            }
+          ]
+        },
+        {
+          "id": "sh-8",
+          "description": "mint canary",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "sh-8:0",
+              "ref": {
+                "item": "decoy-maze"
+              }
+            },
+            {
+              "id": "sh-8:1",
+              "ref": {
+                "item": "shield-volumes"
+              }
+            }
+          ]
+        }
+      ],
+      "rectangles": [
+        {
+          "id": "edge",
+          "color": "color4",
+          "from": {
+            "x": -2,
+            "y": -12
+          },
+          "to": {
+            "x": 3,
+            "y": 1
+          }
+        },
+        {
+          "id": "engine",
+          "color": "color1",
+          "from": {
+            "x": -9,
+            "y": -27
+          },
+          "to": {
+            "x": 9,
+            "y": -16
+          }
+        },
+        {
+          "id": "state",
+          "color": "color7",
+          "from": {
+            "x": -8,
+            "y": -37
+          },
+          "to": {
+            "x": 9,
+            "y": -30
+          }
+        }
+      ],
+      "textBoxes": [
+        {
+          "id": "edge-label",
+          "tile": {
+            "x": -1,
+            "y": 0
+          },
+          "content": "Edge Ingress",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "engine-label",
+          "tile": {
+            "x": -8,
+            "y": -17
+          },
+          "content": "Shield Engine",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "state-label",
+          "tile": {
+            "x": -7,
+            "y": -31
+          },
+          "content": "Compartmented State",
+          "fontSize": 0.6,
+          "orientation": "X"
+        }
+      ]
+    },
+    {
       "id": "formal-verification",
       "name": "Formal Verification & Conformance",
       "items": [
@@ -1292,6 +1806,14 @@
           "id": "artexpot-listener",
           "tile": {
             "x": 6,
+            "y": -4
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-shield",
+          "tile": {
+            "x": 11,
             "y": -4
           },
           "labelHeight": 80
@@ -1334,7 +1856,7 @@
             "y": -12
           },
           "to": {
-            "x": 8,
+            "x": 13,
             "y": 0
           }
         },
@@ -1354,7 +1876,7 @@
       "connectors": [
         {
           "id": "fv-1",
-          "description": "9 model configs",
+          "description": "6 specs, 19 checks",
           "color": "slate",
           "anchors": [
             {
@@ -1403,6 +1925,25 @@
             },
             {
               "id": "fv-3:1",
+              "ref": {
+                "item": "trace-recorder"
+              }
+            }
+          ]
+        },
+        {
+          "id": "fv-5",
+          "description": "shield trace",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "fv-5:0",
+              "ref": {
+                "item": "artexpot-shield"
+              }
+            },
+            {
+              "id": "fv-5:1",
               "ref": {
                 "item": "trace-recorder"
               }
