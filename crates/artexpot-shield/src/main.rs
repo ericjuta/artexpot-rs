@@ -49,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config_path = args
         .config
-        .unwrap_or_else(|| args.state_dir.join("config.json"));
+        .unwrap_or_else(|| args.state_dir.join("shield.json"));
     let initial_cfg = if config_path.exists() {
         ShieldConfig::from_file(&config_path)?
     } else {

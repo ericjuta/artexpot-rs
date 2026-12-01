@@ -56,6 +56,51 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  artexpot-shield-init:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: artexpot-ctl
+    command:
+      - --shield-state-dir=/var/lib/artexpot-shield
+      - --shield-canary-key=/run/artexpot-canary/s3_canary.key
+      - shield
+      - init
+    volumes:
+      - artexpot-shield-state:/var/lib/artexpot-shield
+      - artexpot-shield-canary:/run/artexpot-canary
+    restart: "no"
+
+  artexpot-shield:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: artexpot-shield
+    command:
+      - --listen=0.0.0.0:18070
+      - --state-dir=/var/lib/artexpot-shield
+      - --config=/var/lib/artexpot-shield/shield.json
+      - --canary-key-file=/run/artexpot-canary/s3_canary.key
+    depends_on:
+      artexpot-shield-init:
+        condition: service_completed_successfully
+    ports:
+      - "${ARTEXPOT_BIND_IP:-127.0.0.1}:${ARTEXPOT_SHIELD_PORT:-18070}:18070"
+    volumes:
+      # Compartmented: artexpot-shield NEVER mounts artexpot-state (server RSA/DH keys).
+      - artexpot-shield-state:/var/lib/artexpot-shield
+      - artexpot-shield-canary:/run/artexpot-canary
+    healthcheck:
+      # Check kernel TCP_LISTEN table for port 18070 (0x4696) without generating Shield activity logs.
+      test: ["CMD-SHELL", "grep -qsiE ':4696 [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
   artexpot-s3:
     <<: *hardened
     build:
@@ -67,11 +112,17 @@ services:
       - --root=/decoy/buckets
       - --creds-json=/decoy/creds.json
       - --log=/var/log/artexpot-s3/s3_access.jsonl
+      - --shield-canary-key-file=/run/artexpot-canary/s3_canary.key
+    depends_on:
+      artexpot-shield-init:
+        condition: service_completed_successfully
     ports:
       - "${ARTEXPOT_BIND_IP:-127.0.0.1}:${ARTEXPOT_S3_PORT:-18090}:18090"
     volumes:
       - ./deploy/s3:/decoy:ro
       - artexpot-s3-logs:/var/log/artexpot-s3
+      # Read-only access to the dedicated Shield S3 canary HMAC key only.
+      - artexpot-shield-canary:/run/artexpot-canary:ro
     healthcheck:
       # Check kernel TCP_LISTEN table for port 18090 (0x46AA) without generating S3 access log noise.
       test: ["CMD-SHELL", "grep -qsiE ':46AA [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6"]
@@ -117,12 +168,18 @@ services:
       target: artexpot-ctl
     environment:
       ARTEXPOT_STATE: /state
+      ARTEXPOT_SHIELD_STATE: /var/lib/artexpot-shield
+      ARTEXPOT_SHIELD_CANARY_KEY: /run/artexpot-canary/s3_canary.key
     volumes:
       - artexpot-state:/state
+      - artexpot-shield-state:/var/lib/artexpot-shield
+      - artexpot-shield-canary:/run/artexpot-canary
     restart: "no"
 
 volumes:
   artexpot-state:
+  artexpot-shield-state:
+  artexpot-shield-canary:
   artexpot-s3-logs:
   artexpot-listener-conf:
   artexpot-listener-logs:

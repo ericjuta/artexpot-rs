@@ -10,7 +10,8 @@ Upstream ArtexPot bundles defensive honeypot infrastructure together with offens
 
 - The authenticated `0x01` handshake returns an **inert telemetry descriptor** instead of executable code.
 - The TLS listener (`artexpot-listener`) is a **strictly passive probe recorder and tarpit** — it authenticates and logs inbound connections and never sends commands back to peers.
-- The S3 decoy server (`artexpot-s3`) serves read-only decoy objects with strict path-traversal protection and logs access attempts.
+- The S3 decoy server (`artexpot-s3`) serves read-only decoy objects with strict path-traversal protection, logs access attempts, and statelessly verifies HMAC-minted `artexpot-shield` canary credentials.
+- **`artexpot-shield`** is an observe-by-default defensive web deception and active-defense engine (`watch.js` + `watch.js.map` sensor assets, decoy probe paths, bounded `journeyPrefix` maze, HMAC-minted S3 canaries, and fail-open `ext_authz` / WAF block sinks). It never intercepts real routes, `/.well-known/*`, `/robots.txt`, non-GET/HEAD writes, or verified crawlers.
 
 ## 6 Upstream Concurrency & Persistence Bugs Found by `everystate`
 
@@ -52,23 +53,29 @@ ISODIA_WALKTHROUGHS_DIR="$(pwd)/docs/walkthrough" bun start
 
 ```text
 Dockerfile                  Multi-stage build targeting artexpot-server, artexpot-s3,
-                            artexpot-listener, and artexpot-ctl (non-root uid 10001)
+                            artexpot-listener, artexpot-shield, and artexpot-ctl (uid 10001)
 compose.yaml                Hardened local defensive stack (loopback-only defaults)
 deploy/                     Idempotent state init script, read-only S3 decoy fixtures,
-                            and listener allowlist template
+                            listener allowlist template, and Shield edge adapters
+                            (Cloudflare Worker, Caddy, Nginx, route config example)
 docs/walkthrough/           Isodia architecture walkthrough snapshot, checksum, and cards
-specs/                      TLA+ specifications, fixed + buggy configs, verify.sh
+specs/                      6 TLA+ specifications, 19 fixed + buggy configs, verify.sh
 crates/
   artexpot-proto/           MODP-2048 DH, SHA256-CTR/HMAC-SHA256 AEAD, RSA-3072,
                             lab canary gate, flock-backed StateStore, SessionEngine,
                             and JSONL TraceRecorder for `everystate conform`
   artexpot-server/          Axum HTTP callback sink + decoy responses + protocol router
   artexpot-s3/              Read-only S3 decoy server (SigV4/SigV2 key extraction,
-                            ListBuckets, ListObjectsV2, GetObject/HeadObject, traversal guard)
+                            stateless Shield HMAC canary verification, ListBuckets,
+                            ListObjectsV2, GetObject/HeadObject, traversal guard)
   artexpot-listener/        Passive TLS probe recorder/tarpit with durable ReplayCache
                             and GuardedTranscript
+  artexpot-shield/          Observe-by-default web deception engine (sensor assets,
+                            decoy maze, HMAC S3 canary minting, bounded sessions/RPM,
+                            Local/Webhook/Noop block sinks, ext_authz HTTP API)
   artexpot-ctl/             Operator CLI (keygen, init, register, unregister, list,
-                            timeline, selftest) + live `everystate conform` tests
+                            timeline, selftest, and `shield` subcommands) + live
+                            6-spec `everystate conform` tests
 ```
 
 ## Verification & Testing
@@ -80,17 +87,18 @@ npm i -g everystate
 # Or point to a custom binary path via EVERYSTATE_BIN=/path/to/everystate
 ```
 
-Run the TLA+ model checks (3 exhaustive fixed models + 6 upstream bug reproductions):
+Run the TLA+ model checks (6 exhaustive fixed models + 13 negative invariant-violation reproductions):
 
 ```sh
 sh specs/verify.sh
 ```
 
-Run all Rust unit tests, live TCP/TLS/HTTP & cross-process `flock` integration tests, live `everystate conform` trace conformance tests, and strict Clippy lints:
+Run all Rust unit tests, live TCP/TLS/HTTP & cross-process `flock` integration tests, live 6-spec `everystate conform` trace conformance tests, strict Clippy lints, and Cloudflare Worker edge adapter tests:
 
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+node --test deploy/shield/cloudflare-worker.test.mjs
 ```
 
 ## Quickstart (`artexpot-ctl`)
@@ -129,23 +137,41 @@ docker compose ps
 Default loopback endpoints (`ARTEXPOT_BIND_IP=127.0.0.1`):
 
 - `http://127.0.0.1:18080` — `artexpot-server` (HTTP callback sink + authenticated `/v2/telemetry` endpoint)
-- `http://127.0.0.1:18090` — `artexpot-s3` (read-only decoy S3 buckets from `deploy/s3/`)
+- `http://127.0.0.1:18090` — `artexpot-s3` (read-only decoy S3 buckets from `deploy/s3/` + stateless Shield HMAC canary verification)
+- `http://127.0.0.1:18070` — `artexpot-shield` (observe-by-default web deception engine + `/internal/shield/check` `ext_authz` service)
 - `tls://127.0.0.1:62311` — `artexpot-listener` (passive TLS 1.2+ tarpit and probe recorder)
 
-Operate against the live shared `flock`-backed state volume with the `operator` profile:
+Operate against the live shared `flock`-backed state volumes with the `operator` profile:
 
 ```sh
+# ArtexPot core commands
 docker compose --profile operator run --rm artexpot-ctl register selftest-lab-1 --ttl 3600 --max 1
 docker compose --profile operator run --rm artexpot-ctl list
 docker compose --profile operator run --rm artexpot-ctl timeline --limit 20
 docker compose --profile operator run --rm artexpot-ctl selftest
+
+# ArtexPot Shield commands (Observe -> Enforce -> Off / emergency pause)
+docker compose --profile operator run --rm artexpot-ctl shield status
+docker compose --profile operator run --rm artexpot-ctl shield preview-route /.env
+docker compose --profile operator run --rm artexpot-ctl shield mode enforce
+docker compose --profile operator run --rm artexpot-ctl shield activity --limit 20
+docker compose --profile operator run --rm artexpot-ctl shield unblock 203.0.113.88
+docker compose --profile operator run --rm artexpot-ctl shield mode off
+docker compose --profile operator run --rm artexpot-ctl shield selftest
 ```
+
+Edge reverse-proxy adapters ready to drop in under [`deploy/shield/`](deploy/shield/):
+
+- [`cloudflare-worker.mjs`](deploy/shield/cloudflare-worker.mjs) + [`wrangler.example.toml`](deploy/shield/wrangler.example.toml) — fail-open edge Worker that strips sensitive headers/bodies before forwarding decoy routes (`node --test deploy/shield/cloudflare-worker.test.mjs`)
+- [`caddy.conf`](deploy/shield/caddy.conf) — Caddy `forward_auth` + explicit probe/journey routing
+- [`nginx.conf`](deploy/shield/nginx.conf) — Nginx `auth_request` fail-open block check + decoy locations
+- [`shield-routes.example.json`](deploy/shield/shield-routes.example.json) — example Shield policy/route configuration
 
 Security defaults in [`compose.yaml`](compose.yaml) and [`Dockerfile`](Dockerfile):
 
 - Non-root `artexpot` user (`10001:10001`), read-only root filesystems, `cap_drop: [ALL]`, and `no-new-privileges:true`.
-- Compartmented named volumes (`artexpot-state`, `artexpot-s3-logs`, `artexpot-listener-conf`, `artexpot-listener-logs`) so `artexpot-s3` and `artexpot-listener` never mount server private keys.
-- Silent `/proc/net/tcp` listening-socket healthchecks so container probes never pollute `callbacks.jsonl`, `s3_access.jsonl`, or `sessions.jsonl`.
+- Compartmented named volumes (`artexpot-state`, `artexpot-shield-state`, `artexpot-shield-canary`, `artexpot-s3-logs`, `artexpot-listener-conf`, `artexpot-listener-logs`) so `artexpot-shield`, `artexpot-s3`, and `artexpot-listener` never mount server private keys, and `artexpot-s3` only reads `/run/artexpot-canary/s3_canary.key` read-only.
+- Silent `/proc/net/tcp` listening-socket healthchecks so container probes never pollute `callbacks.jsonl`, `s3_access.jsonl`, `sessions.jsonl`, or `shield_events.jsonl`.
 
 ## License & Attribution
 
