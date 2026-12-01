@@ -101,6 +101,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
 
@@ -112,6 +113,9 @@ jobs:
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           cd dist
+          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+            test -f "artexpot-rs-${TAG}-${target}.tar.gz"
+          done
           sha256sum artexpot-rs-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
           if ! gh release view "$TAG" >/dev/null 2>&1; then
@@ -159,6 +163,8 @@ jobs:
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/build-push-action@v6
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
           context: .
           file: Dockerfile
