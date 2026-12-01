@@ -1,10 +1,10 @@
-# Verify v0.3.0 Release Checksums, SLSA/SPDX Attestations, and Signatures
+# Verify v0.3.1 Release Checksums, SLSA/SPDX Attestations, and Signatures
 
-Follow these procedures to verify `artexpot-rs` `v0.3.0` release binary tarballs, multi-arch GHCR container images, BuildKit attestations, public keyless signatures, and repository walkthrough digests before deployment.
+Follow these procedures to verify `artexpot-rs` `v0.3.1` release binary tarballs, multi-arch GHCR container images, BuildKit attestations, public keyless signatures, and repository walkthrough digests before deployment.
 
 ## 1. Verify Release Binary Tarballs with SHA256SUMS
 
-1. Download `SHA256SUMS` and your target archive (`artexpot-rs-v0.3.0-x86_64-unknown-linux-gnu.tar.gz`, `artexpot-rs-v0.3.0-aarch64-unknown-linux-gnu.tar.gz`, or `artexpot-rs-v0.3.0-aarch64-apple-darwin.tar.gz`) from GitHub Releases.
+1. Download `SHA256SUMS` and your target archive (`artexpot-rs-v0.3.1-x86_64-unknown-linux-gnu.tar.gz`, `artexpot-rs-v0.3.1-aarch64-unknown-linux-gnu.tar.gz`, or `artexpot-rs-v0.3.1-aarch64-apple-darwin.tar.gz`) from GitHub Releases.
 2. Check the SHA-256 digest on Linux:
 
 ```sh
@@ -24,14 +24,14 @@ shasum -a 256 --ignore-missing -c SHA256SUMS
 1. Inspect the multi-arch OCI index for each published image (`artexpot-server`, `artexpot-s3`, `artexpot-listener`, `artexpot-shield`, `artexpot-ctl`) and confirm it lists both `linux/amd64` and `linux/arm64` platform entries plus paired `attestation-manifest` entries:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.0
+docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.1
 ```
 
 2. Inspect the embedded BuildKit SLSA provenance and SPDX SBOM attestations directly with Docker Buildx:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.0 --format '{{json .Provenance}}'
-docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.0 --format '{{json .SBOM}}'
+docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.1 --format '{{json .Provenance}}'
+docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.1 --format '{{json .SBOM}}'
 ```
 
 3. Record the verified index digest (`sha256:...`) from step 1 and pin your deployment manifest to `ghcr.io/ericjuta/artexpot-rs/artexpot-shield@sha256:<INDEX_DIGEST>`.
@@ -60,7 +60,7 @@ cosign verify "ghcr.io/ericjuta/artexpot-rs/artexpot-shield@sha256:<INDEX_DIGEST
 3. Verify release tarballs and container images with the GitHub CLI:
 
 ```sh
-gh attestation verify artexpot-rs-v0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo ericjuta/artexpot-rs
+gh attestation verify artexpot-rs-v0.3.1-x86_64-unknown-linux-gnu.tar.gz --repo ericjuta/artexpot-rs
 gh attestation verify "oci://ghcr.io/ericjuta/artexpot-rs/artexpot-shield@sha256:<INDEX_DIGEST>" --repo ericjuta/artexpot-rs
 ```
 

@@ -1,6 +1,6 @@
 # Workspace Crates, Binaries, Ports, and Environment Variables
 
-This reference lists the Cargo workspace crates, runtime binaries, command-line flags, container services, ports, volumes, and environment variables in `artexpot-rs` v0.3.0 (Rust edition `2024`).
+This reference lists the Cargo workspace crates, runtime binaries, command-line flags, container services, ports, volumes, and environment variables in `artexpot-rs` v0.3.1 (Rust edition `2024`).
 
 ## Workspace Crates
 

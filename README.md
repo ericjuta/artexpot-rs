@@ -18,7 +18,7 @@ To bring up the local loopback stack immediately, run `docker compose up -d --bu
 | Run the five-service stack locally from scratch | [First Run: Local Deception Stack and Verification](docs/tutorials/first-run-local-stack.md) |
 | Place `artexpot-shield` behind Nginx, Caddy, or Cloudflare Workers | [Deploy artexpot-shield Behind Nginx, Caddy, or Cloudflare Workers](docs/how-to/deploy-shield-edge-adapters.md) |
 | Manage `policy.json`, `shield.json` hot-reload, and `0o600` secret files | [Operate policy.json, shield.json Hot-Reload, and 0600 Secret Files](docs/how-to/operate-shield-config-and-secrets.md) |
-| Verify `v0.3.0` release checksums, SLSA/SPDX attestations, and signatures | [Verify v0.3.0 Release Checksums, SLSA/SPDX Attestations, and Signatures](docs/how-to/verify-release-artifacts.md) |
+| Verify `v0.3.1` release checksums, SLSA/SPDX attestations, and signatures | [Verify v0.3.1 Release Checksums, SLSA/SPDX Attestations, and Signatures](docs/how-to/verify-release-artifacts.md) |
 | Look up crates, binaries, ports, HTTP endpoints, schemas, CLI, and TLA+ specs | [Workspace and Binaries](docs/reference/workspace-and-binaries.md) / [Shield HTTP and Config](docs/reference/shield-http-and-config.md) / [CLI and Formal Specs](docs/reference/cli-and-formal-specs.md) |
 | Understand trust boundaries, fail-open vs `degrade-404`, and trace conformance | [Architecture and Trust Boundaries](docs/explanation/architecture-and-trust-boundaries.md) / [Shield Safety Invariants](docs/explanation/shield-safety-invariants.md) |
 
@@ -32,6 +32,6 @@ The repository ships an 8-scene interactive Isodia architecture walkthrough veri
 
 ## Release Artifacts & Supply-Chain Verification
 
-See [Verify v0.3.0 Release Checksums, SLSA/SPDX Attestations, and Signatures](docs/how-to/verify-release-artifacts.md) for `v0.3.0` binary tarball checksums, multi-arch GHCR image BuildKit SLSA/SPDX checks, and public Cosign / GitHub attestation verification.
+See [Verify v0.3.1 Release Checksums, SLSA/SPDX Attestations, and Signatures](docs/how-to/verify-release-artifacts.md) for `v0.3.1` binary tarball checksums, multi-arch GHCR image BuildKit SLSA/SPDX checks, and public Cosign / GitHub attestation verification.
 
 For security reporting and contribution checks, see [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
