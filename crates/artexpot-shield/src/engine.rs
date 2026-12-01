@@ -17,9 +17,10 @@ use http::{HeaderMap, Method, StatusCode};
 use rand::RngCore;
 use serde_json::json;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 use subtle::ConstantTimeEq;
 
 #[derive(Debug, Clone)]
@@ -843,6 +844,77 @@ pub fn next_request_id() -> String {
     format!("shd-{}", hex::encode(b))
 }
 
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((mtime, meta.len()))
+}
+
+/// Spawn a background mtime/size watcher that hot-reloads `shield.json` on change,
+/// preserving persisted `policy.json` mode/paused state and `LastKnownGoodConfig`.
+pub fn spawn_config_watcher(
+    engine: Arc<ShieldEngine>,
+    config_path: PathBuf,
+    poll_interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let mut last_stamp = file_stamp(&config_path);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(poll_interval);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let current = file_stamp(&config_path);
+            if let Some(stamp) = current
+                && Some(stamp) != last_stamp
+            {
+                last_stamp = Some(stamp);
+                match engine.reload_config_file(&config_path) {
+                    Ok(cfg_gen) => {
+                        eprintln!(
+                            "artexpot-shield hot-reloaded {} (config_gen={cfg_gen})",
+                            config_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "artexpot-shield rejected config reload {}: {err}",
+                            config_path.display()
+                        );
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Spawn a Unix `SIGHUP` handler that immediately triggers `engine.reload_config_file`.
+#[cfg(unix)]
+pub fn spawn_sighup_reloader(
+    engine: Arc<ShieldEngine>,
+    config_path: PathBuf,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sig = signal(SignalKind::hangup()).ok()?;
+    Some(tokio::spawn(async move {
+        while sig.recv().await.is_some() {
+            match engine.reload_config_file(&config_path) {
+                Ok(cfg_gen) => {
+                    eprintln!(
+                        "artexpot-shield SIGHUP reloaded {} (config_gen={cfg_gen})",
+                        config_path.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "artexpot-shield SIGHUP rejected {}: {err}",
+                        config_path.display()
+                    );
+                }
+            }
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,5 +971,70 @@ mod tests {
         // 4. Operator unblock clears block and session
         assert!(engine.unblock_source("203.0.113.9").await.unwrap());
         assert!(!engine.blocks().check_source_fail_open("203.0.113.9"));
+    }
+
+    #[tokio::test]
+    async fn live_config_watcher_reloads_valid_preserves_policy_mode_and_rejects_invalid() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("shield.json");
+        let initial = ShieldConfig::default();
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+
+        let cm = Arc::new(ConfigManager::new(initial.clone()).unwrap());
+        let store = Arc::new(
+            DecoySessionStore::load(dir.path(), initial.max_sessions, initial.rpm_budget).unwrap(),
+        );
+        let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
+        let coord = Arc::new(BlockCoordinator::new(dir.path(), local, None, 30));
+        let engine = Arc::new(ShieldEngine::new(cm, store, coord, generate_canary_key()));
+
+        // Persist Observe + paused (mode off) in policy.json
+        engine.store().set_mode_off().unwrap();
+        engine.sync_from_disk();
+        assert_eq!(engine.config_manager().current().0.mode, ShieldMode::Observe);
+        assert!(engine.blocks().is_paused());
+
+        let watcher = spawn_config_watcher(
+            Arc::clone(&engine),
+            cfg_path.clone(),
+            Duration::from_millis(50),
+        );
+
+        // 1. Write valid shield.json attempting to add a new probe path AND mode="enforce".
+        // Hot-reload MUST pick up the new probe_path while preserving policy.json Observe + paused!
+        let mut updated = ShieldConfig {
+            mode: ShieldMode::Enforce,
+            ..Default::default()
+        };
+        updated.probe_paths.push("/admin-canary-v2".to_string());
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&updated).unwrap()).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let (cur_cfg, cur_gen) = engine.config_manager().current();
+        assert!(cur_gen >= 2, "expected config_gen >= 2, got {cur_gen}");
+        assert!(cur_cfg.probe_paths.contains(&"/admin-canary-v2".to_string()));
+        assert_eq!(
+            cur_cfg.mode,
+            ShieldMode::Observe,
+            "hot-reload must preserve persisted policy.json mode"
+        );
+        assert!(
+            engine.blocks().is_paused(),
+            "hot-reload must preserve persisted policy.json paused state"
+        );
+        assert_eq!(engine.metrics().config_reloads_ok.load(Ordering::Relaxed), 1);
+
+        // 2. Write malformed shield.json -> LastKnownGoodConfig preserved & rejected counter incremented!
+        std::fs::write(&cfg_path, b"{ invalid json !!!").unwrap();
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let (after_bad, after_bad_gen) = engine.config_manager().current();
+        assert_eq!(after_bad_gen, cur_gen);
+        assert!(after_bad.probe_paths.contains(&"/admin-canary-v2".to_string()));
+        assert_eq!(
+            engine.metrics().config_reloads_rejected.load(Ordering::Relaxed),
+            1
+        );
+
+        watcher.abort();
     }
 }

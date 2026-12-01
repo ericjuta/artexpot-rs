@@ -798,6 +798,7 @@ async fn live_shield_and_s3_cross_protocol_loopback_e2e() {
         mtime_secs: DEFAULT_MTIME_SECS,
         log_path: Some(s3_log.clone()),
         shield_canary_key: Some(canary_key),
+        shield_notify_url: Some(format!("http://{shield_addr}/internal/shield/s3-canary-hit")),
     });
     let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let s3_addr = s3_listener.local_addr().unwrap();
@@ -894,7 +895,75 @@ async fn live_shield_and_s3_cross_protocol_loopback_e2e() {
         "got: {check_unblocked}"
     );
 
-    // 9. CLI status, activity, selftest all pass
+    // 9. Live cross-protocol S3 -> Shield signed escalation + 401 unsigned rejection + /metrics
+    let unsigned_body = r#"{"source":"127.0.0.1"}"#;
+    let unsigned_bridge = http_roundtrip(
+        shield_addr,
+        &format!(
+            "POST /internal/shield/s3-canary-hit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{unsigned_body}",
+            unsigned_body.len()
+        ),
+    )
+    .await;
+    assert!(
+        unsigned_bridge.starts_with("HTTP/1.1 401 Unauthorized"),
+        "unsigned s3-canary-hit must be rejected with 401, got: {unsigned_bridge}"
+    );
+
+    // Trap direct loopback peer 127.0.0.1 (no X-Forwarded-For) so peer_ip matches artexpot-s3 TCP peer
+    let lo_probe = http_roundtrip(
+        shield_addr,
+        "GET /.env HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(lo_probe.starts_with("HTTP/1.1 200 OK"), "got: {lo_probe}");
+    let lo_minted_ak = lo_probe
+        .lines()
+        .find_map(|l| l.strip_prefix("AWS_ACCESS_KEY_ID="))
+        .expect("synthetic /.env must contain AWS_ACCESS_KEY_ID")
+        .trim()
+        .to_string();
+
+    // Replay the minted key on live artexpot-s3 -> async signed POST escalates 127.0.0.1 on Shield!
+    let s3_hit = http_roundtrip(
+        s3_addr,
+        &format!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: AWS4-HMAC-SHA256 Credential={lo_minted_ak}/20261201/us-east-1/s3/aws4_request\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(s3_hit.starts_with("HTTP/1.1 200 OK"), "got: {s3_hit}");
+
+    let mut escalated_block = false;
+    for _ in 0..20 {
+        let chk = http_roundtrip(
+            shield_addr,
+            "GET /internal/shield/check HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        if chk.starts_with("HTTP/1.1 403 Forbidden") {
+            escalated_block = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        escalated_block,
+        "artexpot-s3 verified shield_hmac hit must escalate trapped peer 127.0.0.1 to 403 on Shield"
+    );
+
+    let metrics_resp = http_roundtrip(
+        shield_addr,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(metrics_resp.starts_with("HTTP/1.1 200 OK"), "got: {metrics_resp}");
+    assert!(
+        metrics_resp.contains("artexpot_shield_s3_canary_escalations_total 1"),
+        "expected s3_canary_escalations_total=1 in /metrics, got:\n{metrics_resp}"
+    );
+
+    // 10. CLI status, activity, selftest all pass
     let status_out = run_ctl(&["shield", "status"]);
     assert!(status_out.contains("\"mode\": \"enforce\""));
     let activity_out = run_ctl(&["shield", "activity", "--limit", "10"]);

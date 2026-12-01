@@ -40,3 +40,4 @@ thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tower = { version = "0.5", features = ["util"] }
+webpki-roots = "1.0"
