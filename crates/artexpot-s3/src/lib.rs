@@ -6,13 +6,15 @@
 //! - `ListBuckets`, `ListObjects` V1/V2 (`prefix`, `delimiter`), `GetBucketLocation`, `HEAD`/`GET`
 //! - Canonical path-traversal protection and per-credential source attribution (`cred_src`)
 
-use artexpot_proto::state::append_jsonl_default;
+use artexpot_proto::state::{
+    append_jsonl_default, format_utc_http_date, format_utc_iso_millis, format_utc_rfc3339_now,
+    utc_now_unix,
+};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::Response;
-use chrono::{DateTime, Utc};
 use md5::{Digest, Md5};
 use percent_encoding::percent_decode_str;
 use rand::Rng;
@@ -178,17 +180,11 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn iso_time(ts: i64) -> String {
-    DateTime::<Utc>::from_timestamp(ts, 0)
-        .unwrap_or_else(Utc::now)
-        .format("%Y-%m-%dT%H:%M:%S.000Z")
-        .to_string()
+    format_utc_iso_millis(ts, 0)
 }
 
 fn rfc2822_time(ts: i64) -> String {
-    DateTime::<Utc>::from_timestamp(ts, 0)
-        .unwrap_or_else(Utc::now)
-        .format("%a, %d %b %Y %H:%M:%S GMT")
-        .to_string()
+    format_utc_http_date(ts)
 }
 
 fn base_headers() -> Vec<(&'static str, String)> {
@@ -618,7 +614,7 @@ async fn handle_axum(State(cfg): State<Arc<S3Config>>, req: Request<Body>) -> Re
 
     if let Some(ref log_path) = cfg.log_path {
         let rec = json!({
-            "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "ts": format_utc_rfc3339_now(),
             "src": peer_src,
             "method": method.as_str(),
             "path": full_path,
@@ -674,7 +670,7 @@ pub async fn notify_shield_canary_hit(
         "cred_src": cred_src,
     }))
     .unwrap_or_default();
-    let ts = Utc::now().timestamp();
+    let ts = utc_now_unix();
     let sig = artexpot_shield::canary::sign_s3_bridge_request(canary_key, ts, &body);
 
     let req = format!(

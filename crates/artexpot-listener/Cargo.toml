@@ -6,7 +6,6 @@ license-file.workspace = true
 
 [dependencies]
 artexpot-proto = { path = "../artexpot-proto" }
-chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
 hmac.workspace = true

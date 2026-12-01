@@ -8,14 +8,13 @@
 //!   protocol path through `artexpot_proto::session::SessionEngine`.
 
 use artexpot_proto::session::SessionEngine;
-use artexpot_proto::state::append_jsonl_default;
+use artexpot_proto::state::{append_jsonl_default, format_utc_rfc3339_now};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderValue, Request, StatusCode};
 use axum::response::Response;
 use base64::Engine as _;
-use chrono::Utc;
 use serde_json::{Map, Value, json};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -91,7 +90,7 @@ async fn handle_any(State(state): State<Arc<ServerState>>, req: Request<Body>) -
         .unwrap_or_default();
 
     let mut rec = json!({
-        "ts": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "ts": format_utc_rfc3339_now(),
         "src": src,
         "method": method,
         "path": full_path,

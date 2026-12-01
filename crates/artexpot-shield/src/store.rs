@@ -8,9 +8,8 @@
 //! - `NoStalePolicyClobber`
 
 use crate::config::ShieldMode;
-use artexpot_proto::state::append_jsonl_default;
+use artexpot_proto::state::{append_jsonl_default, format_utc_rfc3339_now};
 use artexpot_proto::trace::TraceRecorder;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -114,7 +113,7 @@ impl Default for PolicyState {
             mode: ShieldMode::Observe,
             policy_gen: 1,
             paused: false,
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: format_utc_rfc3339_now(),
         }
     }
 }
@@ -400,7 +399,7 @@ impl DecoySessionStore {
             mode: inner.mode,
             policy_gen: inner.policy_gen,
             paused: inner.paused,
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: format_utc_rfc3339_now(),
         }
     }
 
@@ -444,7 +443,7 @@ impl DecoySessionStore {
         disk.mode = new_mode;
         disk.paused = false;
         disk.policy_gen = disk.policy_gen.saturating_add(1);
-        disk.updated_at = Utc::now().to_rfc3339();
+        disk.updated_at = format_utc_rfc3339_now();
         write_json_atomic(&path, &disk, 0o644)?;
 
         inner.mode = disk.mode;
@@ -483,7 +482,7 @@ impl DecoySessionStore {
         disk.mode = ShieldMode::Observe;
         disk.paused = true;
         disk.policy_gen = disk.policy_gen.saturating_add(1);
-        disk.updated_at = Utc::now().to_rfc3339();
+        disk.updated_at = format_utc_rfc3339_now();
         write_json_atomic(&path, &disk, 0o644)?;
 
         let mut inner = self.inner.lock().expect("store lock poisoned");
@@ -507,7 +506,7 @@ impl DecoySessionStore {
         };
         disk.paused = paused;
         disk.policy_gen = disk.policy_gen.saturating_add(1);
-        disk.updated_at = Utc::now().to_rfc3339();
+        disk.updated_at = format_utc_rfc3339_now();
         write_json_atomic(&path, &disk, 0o644)?;
 
         let mut inner = self.inner.lock().expect("store lock poisoned");
