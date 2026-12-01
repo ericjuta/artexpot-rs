@@ -63,6 +63,12 @@ pub fn is_valid_id(id: &str) -> bool {
             .all(|&x| x.is_ascii_alphanumeric() || matches!(x, b'_' | b'.' | b'-'))
 }
 
+/// Validate a 16-byte session identifier encoded as strictly 32 lowercase hex chars.
+pub fn is_valid_sid(sid_hex: &str) -> bool {
+    let b = sid_hex.as_bytes();
+    b.len() == 32 && b.iter().all(|&x| matches!(x, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +123,15 @@ mod tests {
         assert!(!is_valid_id(""));
         assert!(!is_valid_id("../etc/passwd"));
         assert!(!is_valid_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn sid_validation() {
+        assert!(is_valid_sid("0123456789abcdef0123456789abcdef"));
+        assert!(!is_valid_sid("0123456789ABCDEF0123456789ABCDEF"));
+        assert!(!is_valid_sid("0123456789abcdef"));
+        assert!(!is_valid_sid("0123456789abcdef0123456789abcdef0"));
+        assert!(!is_valid_sid("../0123456789abcdef0123456789abc"));
+        assert!(!is_valid_sid("0123456789abcdef0123456789abcdeg"));
     }
 }

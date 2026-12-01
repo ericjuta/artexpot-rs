@@ -9,7 +9,8 @@
 //!    (`O_CREAT | O_EXCL`) rather than a racy `exists()` check followed by `replace()`.
 
 use crate::crypto::{generate_dh_keypair, modp2048_generator, modp2048_prime, to_fixed_256};
-use crate::gate::{GATE_PATTERN, is_valid_canary, is_valid_id};
+use crate::gate::{GATE_PATTERN, is_valid_canary, is_valid_id, is_valid_sid};
+use crate::trace::TraceRecorder;
 use chrono::Utc;
 use num_bigint::BigUint;
 use rand::RngCore;
@@ -21,6 +22,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -167,13 +169,24 @@ pub fn write_json_once<T: Serialize>(path: &Path, val: &T, mode: u32) -> Result<
 #[derive(Debug, Clone)]
 pub struct StateStore {
     v2_dir: PathBuf,
+    trace: Option<Arc<TraceRecorder>>,
 }
 
 impl StateStore {
     pub fn new(v2_dir: impl Into<PathBuf>) -> Self {
         Self {
             v2_dir: v2_dir.into(),
+            trace: None,
         }
+    }
+
+    pub fn with_trace(mut self, trace: Arc<TraceRecorder>) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
+    pub fn trace(&self) -> Option<&Arc<TraceRecorder>> {
+        self.trace.as_ref()
     }
 
     pub fn v2_dir(&self) -> &Path {
@@ -264,6 +277,33 @@ impl StateStore {
         self.v2_dir.join("reg").join(format!("{canary}.json"))
     }
 
+    fn gen_path(&self, canary: &str) -> PathBuf {
+        self.v2_dir.join("reg").join(format!(".gen-{canary}"))
+    }
+
+    fn read_generation(&self, canary: &str) -> u64 {
+        fs::read_to_string(self.gen_path(canary))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn write_generation(&self, canary: &str, gen_num: u64) -> io::Result<()> {
+        let gp = self.gen_path(canary);
+        if let Some(parent) = gp.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = gp.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        writeln!(f, "{gen_num}")?;
+        f.sync_all()?;
+        drop(f);
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, &gp)?;
+        Ok(())
+    }
+
     /// Register a canary under exclusive `flock`.
     pub fn register(
         &self,
@@ -277,7 +317,7 @@ impl StateStore {
         }
         let _guard = self.lock()?;
         let p = self.reg_path(canary);
-        let prev_gen = if p.exists() {
+        let file_gen = if p.exists() {
             let existing: Registration = serde_json::from_slice(&fs::read(&p)?)?;
             if !force {
                 return Err(StateError::AlreadyRegistered(canary.to_string()));
@@ -286,6 +326,8 @@ impl StateStore {
         } else {
             0
         };
+        let prev_gen = file_gen.max(self.read_generation(canary));
+        let next_gen = prev_gen + 1;
         let mut kc = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut kc);
         let now = now_epoch_f64();
@@ -297,9 +339,21 @@ impl StateStore {
             max: max_sessions,
             used: 0,
             sids: Vec::new(),
-            generation: prev_gen + 1,
+            generation: next_gen,
         };
         write_json_atomic(&p, &reg, 0o600)?;
+        self.write_generation(canary, next_gen)?;
+        if force && let Some(ref tr) = self.trace {
+            tr.record_action(
+                "ForceRegister",
+                json!({
+                    "regState": "active",
+                    "regGen": reg.generation,
+                    "regUsed": reg.used,
+                    "lostForceReg": false,
+                }),
+            );
+        }
         self.append_event(
             "registered",
             false,
@@ -324,7 +378,22 @@ impl StateStore {
         if !p.exists() {
             return Ok(false);
         }
+        if let Ok(raw) = fs::read(&p)
+            && let Ok(existing) = serde_json::from_slice::<Registration>(&raw)
+        {
+            let cur = self.read_generation(canary).max(existing.generation);
+            let _ = self.write_generation(canary, cur);
+        }
         fs::remove_file(&p)?;
+        if let Some(ref tr) = self.trace {
+            tr.record_action(
+                "Unregister",
+                json!({
+                    "regState": "absent",
+                    "zombieResurrection": false,
+                }),
+            );
+        }
         self.append_event("unregistered", false, json!({ "canary": canary }))?;
         Ok(true)
     }
@@ -376,6 +445,12 @@ impl StateStore {
         sid_hex: &str,
         item: &QueuedDirective,
     ) -> Result<(), StateError> {
+        if !is_valid_canary(canary) {
+            return Err(StateError::InvalidCanary(canary.to_string()));
+        }
+        if !is_valid_sid(sid_hex) {
+            return Err(StateError::InvalidId(sid_hex.to_string()));
+        }
         if !is_valid_id(&item.id) {
             return Err(StateError::InvalidId(item.id.clone()));
         }

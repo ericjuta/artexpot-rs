@@ -57,6 +57,7 @@ pub struct HandshakeHello {
 struct Inner {
     seen_a: HashSet<String>,
     sessions: HashMap<[u8; SID_BYTES], LiveSession>,
+    result_writes: HashMap<(String, String), usize>,
 }
 
 pub struct SessionEngine {
@@ -83,6 +84,7 @@ impl SessionEngine {
             inner: Mutex::new(Inner {
                 seen_a,
                 sessions: HashMap::new(),
+                result_writes: HashMap::new(),
             }),
             trace: None,
         })
@@ -189,8 +191,15 @@ impl SessionEngine {
         let mut guard = self.inner.lock().ok()?;
         let _flock = self.store.lock().ok()?;
 
-        // Reload persisted replay hashes if another instance updated hsA.txt
+        // Reload persisted replay hashes under flock so separate server processes
+        // sharing the state store cannot accept a cross-process replay of the same DH A.
+        if let Ok(disk_seen) = self.store.load_seen_a() {
+            guard.seen_a.extend(disk_seen);
+        }
         if guard.seen_a.contains(&h_a) {
+            if let Some(tr) = self.store.trace() {
+                tr.record_action("HandshakeRejectReplay", json!({ "hsPhase": "idle" }));
+            }
             let _ = self.store.append_event(
                 "hs_refused",
                 true,
@@ -259,6 +268,18 @@ impl SessionEngine {
             return None;
         }
 
+        if let Some(tr) = self.store.trace() {
+            tr.record_action(
+                "HandshakeLoad",
+                json!({
+                    "hsPhase": "loaded",
+                    "regState": "active",
+                    "regGen": reg.generation,
+                    "regUsed": reg.used,
+                }),
+            );
+        }
+
         let reg_kc = hex::decode(&reg.kc).ok()?;
         let (y_priv, b_bytes) = generate_dh_keypair();
         let y_shared = dh_shared(&a_pub, &y_priv);
@@ -268,6 +289,19 @@ impl SessionEngine {
         reg.used += 1;
         reg.sids.push(sid_hex.clone());
         write_json_atomic(&rp, &reg, 0o600).ok()?;
+        if let Some(tr) = self.store.trace() {
+            tr.record_action(
+                "HandshakeCommit",
+                json!({
+                    "hsPhase": "idle",
+                    "regState": "active",
+                    "regGen": reg.generation,
+                    "regUsed": reg.used,
+                    "zombieResurrection": false,
+                    "lostForceReg": false,
+                }),
+            );
+        }
 
         let end = now + self.conf.life as f64 + 60.0;
         guard.sessions.insert(
@@ -485,11 +519,25 @@ impl SessionEngine {
                     let suffix = if m == "r" { ".json" } else { ".rej.json" };
                     let written = write_json_once(&rd.join(format!("{tid}{suffix}")), &rec, 0o600)
                         .unwrap_or(false);
-                    if written && let Some(ref tr) = self.trace {
-                        tr.record_action(
-                            "BeginWriteResult",
-                            json!({ "resultExists": true, "resultWrites": 1, "tmpCollision": false }),
-                        );
+                    if written {
+                        let writes = {
+                            let entry = guard
+                                .result_writes
+                                .entry((sid_hex.clone(), tid.clone()))
+                                .or_insert(0);
+                            *entry += 1;
+                            *entry
+                        };
+                        if let Some(ref tr) = self.trace {
+                            tr.record_action(
+                                "BeginWriteResult",
+                                json!({
+                                    "resultExists": true,
+                                    "resultWrites": writes,
+                                    "tmpCollision": false,
+                                }),
+                            );
+                        }
                     }
                     let ev_kind = if m == "r" {
                         "result"
@@ -953,5 +1001,58 @@ mod tests {
         }
         // Every single one of the 16 queued tasks must be delivered exactly once (zero loss!)
         assert_eq!(received_payloads.len(), 16);
+    }
+
+    #[test]
+    fn cross_instance_replay_sync_and_sid_validation() {
+        let tmp = tempdir().unwrap();
+        let store = StateStore::new(tmp.path().join("v2"));
+        let s_pub = store.init("/v2/telemetry", 600).unwrap();
+        store.register("selftest-sync-1", 600, 2, false).unwrap();
+
+        // Two independent SessionEngine instances loaded BEFORE the handshake
+        // simulate two separate OS processes sharing the same StateStore.
+        let engine_a = SessionEngine::load(store.clone(), b"inert".to_vec()).unwrap();
+        let engine_b = SessionEngine::load(store.clone(), b"inert".to_vec()).unwrap();
+
+        let (hs_req, _, _, _) = LoopbackClient::build_handshake("selftest-sync-1", &s_pub).unwrap();
+        assert!(
+            engine_a
+                .handle_frame("POST", &hs_req, "127.0.0.1", "a")
+                .is_some(),
+            "first instance accepts fresh handshake"
+        );
+        // Even though max=2 and engine_b loaded before engine_a wrote hsA.txt,
+        // engine_b reloads hsA.txt under flock and MUST reject the replayed DH A.
+        assert!(
+            engine_b
+                .handle_frame("POST", &hs_req, "127.0.0.1", "b")
+                .is_none(),
+            "second instance must reload hsA.txt under flock and reject cross-process replay"
+        );
+
+        // enqueue_directive must reject path-traversal or malformed sid_hex
+        let item = QueuedDirective {
+            id: "t1".into(),
+            sha: "00".into(),
+            p: "bm9vcA==".into(),
+            s: "c2ln".into(),
+        };
+        assert!(matches!(
+            store.enqueue_directive("selftest-sync-1", "../../etc", &item),
+            Err(StateError::InvalidId(_))
+        ));
+        assert!(matches!(
+            store.enqueue_directive("selftest-sync-1", "ABCDEF0123456789ABCDEF0123456789", &item),
+            Err(StateError::InvalidId(_))
+        ));
+        assert!(matches!(
+            store.enqueue_directive(
+                "not-a-valid-canary",
+                "0123456789abcdef0123456789abcdef",
+                &item
+            ),
+            Err(StateError::InvalidCanary(_))
+        ));
     }
 }
