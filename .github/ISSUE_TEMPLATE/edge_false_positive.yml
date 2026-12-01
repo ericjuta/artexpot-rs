@@ -1,0 +1,55 @@
+name: Edge adapter or Shield false positive
+description: Report a legitimate client or verified crawler that was misclassified or degraded by artexpot-shield or an edge adapter
+title: "[False Positive]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: adapter
+    attributes:
+      label: Edge adapter
+      options:
+        - Direct to artexpot-shield
+        - Cloudflare Worker (deploy/shield/cloudflare-worker.mjs)
+        - Nginx (deploy/shield/nginx.conf)
+        - Caddy (deploy/shield/caddy.conf)
+        - Custom reverse proxy
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Shield policy mode
+      options:
+        - observe
+        - engage
+        - strict
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit SHA
+      placeholder: "v0.3.0"
+    validations:
+      required: true
+  - type: textarea
+    id: request_details
+    attributes:
+      label: Request path, method, and relevant headers
+      description: Include the HTTP method, path, User-Agent, and any `X-Shield-Decision` response header (redact secrets and private IPs).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected routing or decision
+      description: Explain why this request should pass through to origin or receive a different Shield action.
+    validations:
+      required: true
+  - type: checkboxes
+    id: proxy_checks
+    attributes:
+      label: Proxy configuration checks
+      options:
+        - label: Confirmed `trusted_proxies` includes the edge proxy CIDR
+        - label: Confirmed `X-Shield-Verified-Bot` / Edge HMAC settings if applicable

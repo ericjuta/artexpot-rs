@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/ericjuta/artexpot-rs/blob/main/SECURITY.md
+    about: Do not report security vulnerabilities in public issues. Read SECURITY.md for private disclosure steps.
