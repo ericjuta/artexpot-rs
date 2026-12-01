@@ -1,16 +1,39 @@
-//! Live execution conformance tests against the formally verified TLA+ specs
-//! (`specs/SessionServer.tla`, `specs/CanaryHandshake.tla`, `specs/TlsListener.tla`)
-//! plus an end-to-end CLI smoke test for `artexpot-ctl`.
+//! Live execution conformance tests against ALL 6 formally verified TLA+ specs:
+//! - `specs/SessionServer.tla`
+//! - `specs/CanaryHandshake.tla`
+//! - `specs/TlsListener.tla`
+//! - `specs/ShieldPolicy.tla`
+//! - `specs/ShieldBudgetAndSession.tla`
+//! - `specs/WafBlockSink.tla`
+//!
+//! Every TLA+ trace action is emitted directly by production engines/stores
+//! via `Optional Arc<TraceRecorder>` (zero test-side `record_action` calls),
+//! plus live loopback HTTP + cross-protocol S3 canary + CLI smoke tests.
 
 use artexpot_listener::{GuardedTranscript, ReplayCache, build_hello, now_secs};
 use artexpot_proto::session::{LoopbackClient, SessionEngine};
 use artexpot_proto::state::{QueuedDirective, StateStore};
 use artexpot_proto::trace::TraceRecorder;
+use artexpot_s3::{DEFAULT_MTIME_SECS, S3Config, router as s3_router};
+use artexpot_shield::canary::{generate_canary_key, verify_s3_canary_key};
+use artexpot_shield::config::{ConfigManager, ShieldConfig, ShieldMode};
+use artexpot_shield::engine::ShieldEngine;
+use artexpot_shield::http::router as shield_router;
+use artexpot_shield::sink::{
+    BlockCoordinator, LocalBlockSink, NoopSink, SinkError, SinkFuture, WafBlockSink,
+};
+use artexpot_shield::store::{BudgetDecision, DecoySessionStore};
+use http::{HeaderMap, Method, StatusCode};
 use serde_json::json;
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 fn specs_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -442,4 +465,443 @@ fn cli_end_to_end_smoke_test() {
 
     let out = run(&["unregister", "artexcanary-i0-deadbeef"]);
     assert!(out.contains("unregistered artexcanary-i0-deadbeef"));
+}
+
+#[tokio::test]
+async fn live_shield_policy_conforms_to_tla_spec() {
+    let dir = tempdir().unwrap();
+    let trace_path = dir.path().join("shield_policy_trace.jsonl");
+    let recorder = Arc::new(TraceRecorder::create(&trace_path).unwrap());
+
+    recorder.record_init(json!({
+        "mode": "observe",
+        "configValid": true,
+        "configGen": 1,
+        "sourceState": "clean",
+        "decoyServed": false,
+        "leadFollowed": false,
+        "lastOutcome": "none",
+        "realRouteDiverted": false,
+        "originSecretLeaked": false,
+        "observeActed": false,
+        "configPanicked": false,
+    }));
+
+    let cfg = ShieldConfig::default();
+    let cfg_mgr = Arc::new(
+        ConfigManager::new(cfg.clone())
+            .unwrap()
+            .with_trace(Arc::clone(&recorder)),
+    );
+    let store = Arc::new(
+        DecoySessionStore::load(dir.path(), cfg.max_sessions, cfg.rpm_budget).unwrap(),
+    );
+    let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
+    let blocks = Arc::new(BlockCoordinator::new(
+        dir.path(),
+        local,
+        Some(Arc::new(NoopSink)),
+        16,
+    ));
+    let engine = ShieldEngine::new(
+        Arc::clone(&cfg_mgr),
+        store,
+        blocks,
+        generate_canary_key(),
+    )
+    .with_policy_trace(Arc::clone(&recorder));
+
+    let hdrs = HeaderMap::new();
+
+    // 1. Real public route -> RequestRealRoute
+    let r = engine
+        .handle_request(&Method::GET, "/pricing", &hdrs, "s1", &[])
+        .await;
+    assert!(r.pass_real);
+
+    // 2. Decoy probe in Observe mode -> 404, RequestDecoyInObserve
+    let r = engine
+        .handle_request(&Method::GET, "/.env", &hdrs, "s1", &[])
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // 3. Invalid config reload -> rejected, preserves last-known-good (ReloadBadConfig)
+    assert!(cfg_mgr.reload_from_bytes(b"{not valid json").is_err());
+
+    // 4. Valid config reload -> bumps configGen to 2 (ReloadValidConfig)
+    let mut cfg2 = cfg.clone();
+    cfg2.site_seed = "reloaded-seed-v2".to_string();
+    let new_gen = cfg_mgr
+        .reload_from_bytes(&serde_json::to_vec(&cfg2).unwrap())
+        .unwrap();
+    assert_eq!(new_gen, 2);
+
+    // 5. Switch to Enforce mode -> SetMode
+    engine.set_mode(ShieldMode::Enforce).unwrap();
+
+    // 6. Probe /.env in Enforce -> 200 synthetic decoy, RequestDecoyInEnforce (trapped, not blocked)
+    let r = engine
+        .handle_request(&Method::GET, "/.env", &hdrs, "s1", &[])
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("AWS_ACCESS_KEY_ID="));
+
+    // 7. Follow journeyPrefix lead -> FollowDecoyLead (now blocked, returns 403!)
+    let journey = format!("{}backup-index", cfg.journey_prefix);
+    let r = engine
+        .handle_request(&Method::GET, &journey, &hdrs, "s1", &[])
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(!r.request_id.is_empty());
+
+    // 8. Subsequent request from blocked source -> RequestWhileBlocked (403 + x-request-id)
+    let r = engine
+        .handle_request(&Method::GET, "/.env", &hdrs, "s1", &[])
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(!r.request_id.is_empty());
+
+    assert_trace_conforms("ShieldPolicy.tla", "ShieldPolicyFixed.cfg", &trace_path);
+}
+
+#[test]
+fn live_shield_budget_and_session_conforms_to_tla_spec() {
+    let dir = tempdir().unwrap();
+    let trace_path = dir.path().join("shield_budget_trace.jsonl");
+    let recorder = Arc::new(TraceRecorder::create(&trace_path).unwrap());
+
+    recorder.record_init(json!({
+        "mode": "observe",
+        "sessions": [],
+        "rpmCount": { "s1": 0, "s2": 0, "s3": 0 },
+        "throttled": { "s1": false, "s2": false, "s3": false },
+        "seenNoncesMem": [],
+        "seenNoncesDisk": [],
+        "nonceAccepts": { "n1": 0, "n2": 0 },
+        "policyGen": 1,
+        "writerLoadedGen": 0,
+        "staleClobber": false,
+    }));
+
+    // MaxSessions = 2, MaxRpm = 2 matching ShieldBudgetAndSessionFixed.cfg
+    let store = DecoySessionStore::load_with_trace(dir.path(), 2, 2, Arc::clone(&recorder))
+        .unwrap()
+        .with_trace_sources(&["s1", "s2", "s3"]);
+
+    // 1. Switch to Enforce mode (emits SwitchMode + UpdatePolicy)
+    store.set_mode(ShieldMode::Enforce).unwrap();
+
+    // 2. Consume per-source RPM budget for s1: 1 -> Allowed, 2 -> Allowed, 3 -> Throttled
+    let now = artexpot_shield::store::now_secs();
+    assert_eq!(store.consume_budget("s1", now), BudgetDecision::Allowed);
+    assert_eq!(store.consume_budget("s1", now), BudgetDecision::Allowed);
+    assert!(matches!(
+        store.consume_budget("s1", now),
+        BudgetDecision::Throttled { .. }
+    ));
+
+    // 3. Admit trapped sessions up to MaxSessions=2, then s3 evicts oldest s1
+    let _ = store.admit_trapped_session("s1");
+    let _ = store.admit_trapped_session("s2");
+    assert_eq!(store.session_count(), 2);
+    let _ = store.admit_trapped_session("s3");
+    assert_eq!(store.session_count(), 2);
+
+    // 4. Persist edge nonce n1 under flock, restart store, verify replay is rejected
+    assert!(store.check_and_record_nonce("n1").unwrap());
+    drop(store);
+
+    let restarted =
+        DecoySessionStore::load_with_trace(dir.path(), 2, 2, Arc::clone(&recorder)).unwrap();
+    assert!(
+        !restarted.check_and_record_nonce("n1").unwrap(),
+        "restarted store must reject persisted nonce n1"
+    );
+    assert!(restarted.check_and_record_nonce("n2").unwrap());
+
+    assert_trace_conforms(
+        "ShieldBudgetAndSession.tla",
+        "ShieldBudgetAndSessionFixed.cfg",
+        &trace_path,
+    );
+}
+
+#[derive(Debug)]
+struct ControllableRemoteSink {
+    healthy: Arc<AtomicBool>,
+}
+
+impl WafBlockSink for ControllableRemoteSink {
+    fn name(&self) -> &'static str {
+        "controllable-test-waf"
+    }
+
+    fn upsert_block<'a>(
+        &'a self,
+        _source: &'a str,
+        _expires_at: u64,
+    ) -> SinkFuture<'a, Result<(), SinkError>> {
+        let ok = self.healthy.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if ok {
+                Ok(())
+            } else {
+                Err(SinkError::RemoteUnavailable("simulated outage".to_string()))
+            }
+        })
+    }
+
+    fn delete_blocks<'a>(
+        &'a self,
+        _sources: &'a [String],
+    ) -> SinkFuture<'a, Result<(), SinkError>> {
+        let ok = self.healthy.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if ok {
+                Ok(())
+            } else {
+                Err(SinkError::RemoteUnavailable("simulated outage".to_string()))
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn live_waf_block_sink_conforms_to_tla_spec() {
+    let dir = tempdir().unwrap();
+    let trace_path = dir.path().join("waf_sink_trace.jsonl");
+    let recorder = Arc::new(TraceRecorder::create(&trace_path).unwrap());
+
+    recorder.record_init(json!({
+        "now": 0,
+        "wafHealthy": true,
+        "paused": false,
+        "localBlocks": { "s1": 0, "s2": 0 },
+        "remoteBlocks": { "s1": 0, "s2": 0 },
+        "pendingDeletes": [],
+        "apiWrites": 0,
+        "failClosedOccurred": false,
+        "unmanagedMutated": false,
+    }));
+
+    let healthy = Arc::new(AtomicBool::new(true));
+    let remote = Arc::new(ControllableRemoteSink {
+        healthy: Arc::clone(&healthy),
+    });
+    let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
+    let coord = BlockCoordinator::new(dir.path(), local, Some(remote), 2)
+        .with_trace(Arc::clone(&recorder));
+
+    // 1. Block s1 with logical TTL=1 (local + remote write, apiWrites=1)
+    let t0 = artexpot_shield::store::now_secs();
+    coord.block_source_at("s1", t0 + 1, 1).await.unwrap();
+
+    // 2. Remote WAF fails -> fail-open check returns false (AdapterCheck)
+    healthy.store(false, Ordering::SeqCst);
+    coord.mark_waf_outage();
+    assert!(!coord.check_source_fail_open("s1"));
+
+    // 3. Tick advances clock past TTL -> s1 expires locally and is journaled in pendingDeletes
+    coord.reconcile_tick(t0 + 2).await.unwrap();
+
+    // 4. WAF recovers -> WafRecover reconciles pendingDeletes in 1 batched API write
+    healthy.store(true, Ordering::SeqCst);
+    let reconciled = coord.recover_and_reconcile().await.unwrap();
+    assert_eq!(reconciled, 1);
+
+    // 5. Advance tick to open a fresh API write window, then Block s2 -> PauseShield -> ResumeShield
+    coord.reconcile_tick(t0 + 3).await.unwrap();
+    coord.block_source_at("s2", t0 + 4, 1).await.unwrap();
+    let cleared = coord.pause_shield().await.unwrap();
+    assert!(cleared >= 1);
+    coord.resume_shield();
+
+    assert_trace_conforms("WafBlockSink.tla", "WafBlockSinkFixed.cfg", &trace_path);
+}
+
+async fn http_roundtrip(addr: SocketAddr, req: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[tokio::test]
+async fn live_shield_and_s3_cross_protocol_loopback_e2e() {
+    let dir = tempdir().unwrap();
+    let shield_state = dir.path().join("shield-state");
+    let canary_key_path = dir.path().join("canary/s3_canary.key");
+    let s3_root = dir.path().join("s3-buckets");
+    let s3_log = dir.path().join("s3-state/s3_access.jsonl");
+    std::fs::create_dir_all(s3_root.join("backups/2026")).unwrap();
+    std::fs::write(s3_root.join("backups/2026/manifest.txt"), b"decoy-s3-object").unwrap();
+
+    let ctl = env!("CARGO_BIN_EXE_artexpot-ctl");
+    let run_ctl = |args: &[&str]| {
+        let out = Command::new(ctl)
+            .arg("--shield-state-dir")
+            .arg(&shield_state)
+            .arg("--shield-canary-key")
+            .arg(&canary_key_path)
+            .args(args)
+            .output()
+            .expect("spawn artexpot-ctl shield");
+        assert!(
+            out.status.success(),
+            "artexpot-ctl {:?} failed\nstdout:\n{}\nstderr:\n{}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // 1. Initialize Shield via CLI (starts in safe Observe mode + creates 0600 s3_canary.key)
+    let init_out = run_ctl(&["shield", "init"]);
+    assert!(init_out.contains("\"mode\": \"observe\""));
+    assert!(canary_key_path.exists());
+
+    // 2. Preview routes & snippet via CLI
+    let preview_env = run_ctl(&["shield", "preview-route", "/.env"]);
+    assert!(preview_env.contains("DecoyProbe"));
+    let preview_bot = run_ctl(&["shield", "preview-route", "/.env", "--verified-bot"]);
+    assert!(preview_bot.contains("VerifiedBot"));
+    let snippet_out = run_ctl(&["shield", "snippet", "--origin", "https://edge.example.invalid"]);
+    assert!(snippet_out.contains("sha384-"));
+
+    // 3. Boot live artexpot-shield + artexpot-s3 on loopback sharing ONLY s3_canary.key
+    let canary_key = artexpot_shield::canary::load_canary_key_file(&canary_key_path).unwrap();
+    let cfg = ShieldConfig::from_file(&shield_state.join("shield.json")).unwrap();
+    let cfg_mgr = Arc::new(ConfigManager::new(cfg.clone()).unwrap());
+    let store = Arc::new(
+        DecoySessionStore::load(&shield_state, cfg.max_sessions, cfg.rpm_budget).unwrap(),
+    );
+    let local = Arc::new(LocalBlockSink::load(&shield_state, 0).unwrap());
+    let blocks = Arc::new(BlockCoordinator::new(&shield_state, local, None, 30));
+    let engine = Arc::new(ShieldEngine::new(cfg_mgr, store, blocks, canary_key));
+
+    let shield_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let shield_addr = shield_listener.local_addr().unwrap();
+    let shield_app = shield_router(Arc::clone(&engine));
+    let shield_srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            shield_listener,
+            shield_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let s3_cfg = Arc::new(S3Config {
+        root: s3_root,
+        creds: HashMap::new(),
+        mtime_secs: DEFAULT_MTIME_SECS,
+        log_path: Some(s3_log.clone()),
+        shield_canary_key: Some(canary_key),
+    });
+    let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    let s3_app = s3_router(s3_cfg);
+    let s3_srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            s3_listener,
+            s3_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // 4. In Observe mode, GET /.env returns 404 (never traps)
+    let resp = http_roundtrip(
+        shield_addr,
+        "GET /.env HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.55\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "got: {resp}");
+
+    // 5. Switch to Enforce mode via CLI; running artexpot-shield syncs policy.json live!
+    let mode_out = run_ctl(&["shield", "mode", "enforce"]);
+    assert!(mode_out.contains("\"mode\": \"enforce\""));
+
+    let resp = http_roundtrip(
+        shield_addr,
+        "GET /.env HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.55\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+    assert!(resp.to_ascii_lowercase().contains("x-robots-tag: noindex"));
+    assert!(resp.to_ascii_lowercase().contains("x-request-id:"));
+
+    let minted_ak = resp
+        .lines()
+        .find_map(|l| l.strip_prefix("AWS_ACCESS_KEY_ID="))
+        .expect("synthetic /.env must contain AWS_ACCESS_KEY_ID")
+        .trim()
+        .to_string();
+    let expected_src =
+        verify_s3_canary_key(&canary_key, &minted_ak).expect("minted key must verify");
+
+    // 6. Attacker tries the minted S3 canary key against live artexpot-s3 -> 200 + attributed log!
+    let s3_resp = http_roundtrip(
+        s3_addr,
+        &format!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: AWS4-HMAC-SHA256 Credential={minted_ak}/20261201/us-east-1/s3/aws4_request\r\nUser-Agent: aws-cli/2.15\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(s3_resp.starts_with("HTTP/1.1 200 OK"), "got: {s3_resp}");
+    assert!(s3_resp.contains("<Name>backups</Name>"));
+
+    let s3_entries: Vec<serde_json::Value> = std::fs::read_to_string(&s3_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(s3_entries.len(), 1);
+    assert_eq!(
+        s3_entries[0]["cred_src"].as_str(),
+        Some(expected_src.as_str())
+    );
+
+    // 7. Attacker follows journeyPrefix lead -> triggers bounded 403 block on ext_authz & ingress
+    let journey_req = format!(
+        "GET {}backup-index HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.55\r\nConnection: close\r\n\r\n",
+        cfg.journey_prefix
+    );
+    let _ = http_roundtrip(shield_addr, &journey_req).await;
+
+    let check_blocked = http_roundtrip(
+        shield_addr,
+        "GET /internal/shield/check HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.55\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        check_blocked.starts_with("HTTP/1.1 403 Forbidden"),
+        "got: {check_blocked}"
+    );
+    assert!(check_blocked.to_ascii_lowercase().contains("x-request-id:"));
+
+    // 8. Operator unblocks via CLI -> ext_authz immediately allows again!
+    let unblock_out = run_ctl(&["shield", "unblock", "203.0.113.55"]);
+    assert!(unblock_out.contains("\"unblocked\": true"));
+
+    let check_unblocked = http_roundtrip(
+        shield_addr,
+        "GET /internal/shield/check HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.55\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        check_unblocked.starts_with("HTTP/1.1 200 OK"),
+        "got: {check_unblocked}"
+    );
+
+    // 9. CLI status, activity, selftest all pass
+    let status_out = run_ctl(&["shield", "status"]);
+    assert!(status_out.contains("\"mode\": \"enforce\""));
+    let activity_out = run_ctl(&["shield", "activity", "--limit", "10"]);
+    assert!(activity_out.contains("203.0.113.55"));
+    let selftest_out = run_ctl(&["shield", "selftest"]);
+    assert!(selftest_out.contains("SHIELD SELFTEST OK"));
+
+    shield_srv.abort();
+    s3_srv.abort();
 }

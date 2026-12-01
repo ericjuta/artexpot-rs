@@ -5,6 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+artexpot-shield = { path = "../artexpot-shield" }
 axum.workspace = true
 chrono.workspace = true
 clap.workspace = true

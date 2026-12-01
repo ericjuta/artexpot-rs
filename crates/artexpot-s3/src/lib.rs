@@ -42,6 +42,32 @@ pub struct S3Config {
     pub creds: HashMap<String, S3Credential>,
     pub mtime_secs: i64,
     pub log_path: Option<PathBuf>,
+    /// Optional shared HMAC-SHA256 canary key for stateless verification of
+    /// `artexpot-shield`-minted synthetic S3 access keys.
+    pub shield_canary_key: Option<[u8; 32]>,
+}
+
+fn discover_decoy_buckets(root: &Path) -> Vec<String> {
+    let mut buckets = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return buckets;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        // Never follow symlinks when discovering decoy buckets.
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && !name.starts_with('.')
+        {
+            buckets.push(name.to_string());
+        }
+    }
+    buckets.sort();
+    buckets
 }
 
 #[derive(Debug)]
@@ -278,7 +304,18 @@ pub fn handle_s3(
             None,
         );
     };
-    let Some(cred) = cfg.creds.get(&ak) else {
+    let cred_owned: S3Credential;
+    let cred: &S3Credential = if let Some(static_cred) = cfg.creds.get(&ak) {
+        static_cred
+    } else if let Some(ref canary_key) = cfg.shield_canary_key
+        && let Some(shield_src) = artexpot_shield::canary::verify_s3_canary_key(canary_key, &ak)
+    {
+        cred_owned = S3Credential {
+            buckets: discover_decoy_buckets(&cfg.root),
+            src: Some(shield_src),
+        };
+        &cred_owned
+    } else {
         return s3_error(
             "InvalidAccessKeyId",
             StatusCode::FORBIDDEN,
@@ -633,6 +670,7 @@ mod tests {
             creds,
             mtime_secs: DEFAULT_MTIME_SECS,
             log_path: None,
+            shield_canary_key: None,
         };
 
         let mut hdrs = HeaderMap::new();
@@ -721,6 +759,7 @@ mod tests {
             creds,
             mtime_secs: DEFAULT_MTIME_SECS,
             log_path: Some(log_path.clone()),
+            shield_canary_key: None,
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -816,5 +855,107 @@ mod tests {
         assert_eq!(entries[3]["status"].as_u64(), Some(200));
         assert_eq!(entries[4]["status"].as_u64(), Some(404));
         assert_eq!(entries[5]["status"].as_u64(), Some(404));
+    }
+
+    #[tokio::test]
+    async fn live_s3_verifies_shield_hmac_canary_keys_and_logs_attribution() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("buckets");
+        let log_path = tmp.path().join("state/s3_access.jsonl");
+        fs::create_dir_all(root.join("backups/2026")).unwrap();
+        fs::write(root.join("backups/2026/manifest.txt"), b"decoy-manifest").unwrap();
+
+        let canary_key = [0x5Au8; 32];
+        let (access_key_id, _secret_key, visitor_tag) =
+            artexpot_shield::canary::mint_s3_canary_credentials(
+                &canary_key,
+                "203.0.113.42",
+                "test-site",
+            );
+        let expected_cred_src = format!("shield_hmac:{visitor_tag}");
+
+        let cfg = Arc::new(S3Config {
+            root,
+            creds: HashMap::new(),
+            mtime_secs: DEFAULT_MTIME_SECS,
+            log_path: Some(log_path.clone()),
+            shield_canary_key: Some(canary_key),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(cfg);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // 1. Valid Shield-minted HMAC canary key lists buckets and reads objects
+        let auth = format!(
+            "Authorization: AWS4-HMAC-SHA256 Credential={access_key_id}/20261201/us-east-1/s3/aws4_request\r\nUser-Agent: aws-cli/2.15\r\nConnection: close\r\n\r\n"
+        );
+        let resp = http_roundtrip(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: localhost\r\n{auth}"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+        assert!(resp.contains("<Name>backups</Name>"));
+
+        let resp = http_roundtrip(
+            addr,
+            &format!("GET /backups/2026/manifest.txt HTTP/1.1\r\nHost: localhost\r\n{auth}"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.ends_with("decoy-manifest"));
+
+        // 2. Write attempt with canary key must still be 403 AccessDenied
+        let resp = http_roundtrip(
+            addr,
+            &format!("PUT /backups/evil.txt HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n{auth}"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 3. Tampered canary key must be rejected as InvalidAccessKeyId
+        let mut tampered = access_key_id.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == '0' { '1' } else { '0' });
+        let bad_auth = format!(
+            "Authorization: AWS4-HMAC-SHA256 Credential={tampered}/20261201/us-east-1/s3/aws4_request\r\nUser-Agent: aws-cli/2.15\r\nConnection: close\r\n\r\n"
+        );
+        let resp = http_roundtrip(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: localhost\r\n{bad_auth}"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(resp.contains("InvalidAccessKeyId"));
+
+        srv.abort();
+
+        let entries: Vec<serde_json::Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries[0]["cred_src"].as_str(),
+            Some(expected_cred_src.as_str())
+        );
+        assert_eq!(
+            entries[1]["cred_src"].as_str(),
+            Some(expected_cred_src.as_str())
+        );
+        assert_eq!(
+            entries[2]["cred_src"].as_str(),
+            Some(expected_cred_src.as_str())
+        );
+        assert!(entries[3]["cred_src"].is_null());
     }
 }
