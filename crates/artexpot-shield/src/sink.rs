@@ -15,10 +15,13 @@ use crate::config::MAX_BLOCK_TTL_SECS;
 use crate::store::{FlockGuard, now_secs, write_json_atomic};
 use artexpot_proto::trace::TraceRecorder;
 use hmac::{Hmac, KeyInit, Mac};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -28,6 +31,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 type HmacSha256 = Hmac<Sha256>;
 pub type SinkFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -256,15 +260,21 @@ pub fn sign_webhook_payload(secret: &str, timestamp: u64, body: &[u8]) -> String
 
 #[derive(Debug, Clone)]
 struct ParsedHttpUrl {
+    use_tls: bool,
     host_port: String,
     host_header: String,
+    server_name: String,
     path: String,
 }
 
 fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, SinkError> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| SinkError::InvalidUrl(url.to_string()))?;
+    let (use_tls, default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, 443u16, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, 80u16, r)
+    } else {
+        return Err(SinkError::InvalidUrl(url.to_string()));
+    };
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
@@ -272,16 +282,52 @@ fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, SinkError> {
     if authority.is_empty() {
         return Err(SinkError::InvalidUrl(url.to_string()));
     }
-    let host_port = if authority.contains(':') {
-        authority.to_string()
+    let (server_name, host_port) = if let Some(bracket_rest) = authority.strip_prefix('[') {
+        let Some(end) = bracket_rest.find(']') else {
+            return Err(SinkError::InvalidUrl(url.to_string()));
+        };
+        let host = &bracket_rest[..end];
+        let after = &bracket_rest[end + 1..];
+        let hp = if after.is_empty() {
+            format!("[{host}]:{default_port}")
+        } else if after.starts_with(':') {
+            authority.to_string()
+        } else {
+            return Err(SinkError::InvalidUrl(url.to_string()));
+        };
+        (host.to_string(), hp)
+    } else if let Some((host, _port)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(SinkError::InvalidUrl(url.to_string()));
+        }
+        (host.to_string(), authority.to_string())
     } else {
-        format!("{authority}:80")
+        (authority.to_string(), format!("{authority}:{default_port}"))
     };
+
     Ok(ParsedHttpUrl {
+        use_tls,
         host_port,
         host_header: authority.to_string(),
+        server_name,
         path: path.to_string(),
     })
+}
+
+fn default_root_store() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
+}
+
+fn build_tls_connector(roots: RootCertStore) -> Result<TlsConnector, SinkError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| SinkError::InvalidUrl(format!("tls config error: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
 #[derive(Debug)]
@@ -290,15 +336,26 @@ struct WebhookBudgetState {
     writes_in_window: u32,
 }
 
-/// Implementation 3: HMAC-SHA256 signed HTTP webhook sink with bounded API
+/// Implementation 3: HMAC-SHA256 signed HTTP/HTTPS webhook sink with bounded API
 /// write rate budget, batched deletes, and strict connect/read timeouts.
-#[derive(Debug)]
 pub struct WebhookBlockSink {
     url: ParsedHttpUrl,
     secret: String,
     timeout: Duration,
     max_writes_per_min: u32,
+    tls_connector: TlsConnector,
     budget: Mutex<WebhookBudgetState>,
+}
+
+impl fmt::Debug for WebhookBlockSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookBlockSink")
+            .field("url", &self.url)
+            .field("secret", &"[REDACTED]")
+            .field("timeout", &self.timeout)
+            .field("max_writes_per_min", &self.max_writes_per_min)
+            .finish()
+    }
 }
 
 impl WebhookBlockSink {
@@ -308,15 +365,35 @@ impl WebhookBlockSink {
         timeout_ms: u64,
         max_writes_per_min: u32,
     ) -> Result<Self, SinkError> {
+        Self::new_with_roots(
+            url,
+            secret,
+            timeout_ms,
+            max_writes_per_min,
+            default_root_store(),
+        )
+    }
+
+    /// Construct a `WebhookBlockSink` with an explicit TLS `RootCertStore`
+    /// (for private enterprise CAs or self-signed integration tests).
+    pub fn new_with_roots(
+        url: &str,
+        secret: String,
+        timeout_ms: u64,
+        max_writes_per_min: u32,
+        roots: RootCertStore,
+    ) -> Result<Self, SinkError> {
         let parsed = parse_http_url(url)?;
         if secret.trim().is_empty() {
             return Err(SinkError::InvalidUrl("empty webhook secret".into()));
         }
+        let tls_connector = build_tls_connector(roots)?;
         Ok(Self {
             url: parsed,
             secret,
             timeout: Duration::from_millis(timeout_ms.clamp(100, 5_000)),
             max_writes_per_min: max_writes_per_min.max(1),
+            tls_connector,
             budget: Mutex::new(WebhookBudgetState {
                 window_start_secs: now_secs(),
                 writes_in_window: 0,
@@ -370,12 +447,23 @@ impl WebhookBlockSink {
         );
 
         let fut = async {
-            let mut stream = TcpStream::connect(&self.url.host_port).await?;
-            stream.write_all(req.as_bytes()).await?;
-            stream.write_all(&body).await?;
-            stream.flush().await?;
+            let tcp = TcpStream::connect(&self.url.host_port).await?;
             let mut resp = Vec::with_capacity(512);
-            stream.take(4096).read_to_end(&mut resp).await?;
+            if self.url.use_tls {
+                let server_name = ServerName::try_from(self.url.server_name.clone())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+                let mut tls = self.tls_connector.connect(server_name, tcp).await?;
+                tls.write_all(req.as_bytes()).await?;
+                tls.write_all(&body).await?;
+                tls.flush().await?;
+                tls.take(4096).read_to_end(&mut resp).await?;
+            } else {
+                let mut stream = tcp;
+                stream.write_all(req.as_bytes()).await?;
+                stream.write_all(&body).await?;
+                stream.flush().await?;
+                stream.take(4096).read_to_end(&mut resp).await?;
+            }
             Ok::<Vec<u8>, std::io::Error>(resp)
         };
 
@@ -981,5 +1069,141 @@ mod tests {
         assert_eq!(reconciled, 1);
         assert!(coord.pending_deletes().is_empty());
         assert!(coord.waf_healthy());
+    }
+
+    #[tokio::test]
+    async fn webhook_sink_delivers_signed_upsert_and_delete_over_real_tls() {
+        use rustls::ServerConfig;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::TlsAcceptor;
+
+        // Generate ephemeral self-signed cert for localhost / 127.0.0.1
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+        ])
+        .unwrap();
+        let cert_der = CertificateDer::from(certified.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.key_pair.serialize_der(),
+        ));
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der.clone()).unwrap();
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let secret = "https-webhook-secret-v2".to_string();
+        let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let rec_clone = Arc::clone(&received);
+        let sec_clone = secret.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                let rec = Arc::clone(&rec_clone);
+                let sec = sec_clone.clone();
+                tokio::spawn(async move {
+                    let mut tls = acc.accept(tcp).await.unwrap();
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = tls.read(&mut chunk).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                            let content_len: usize = hdr_str
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= pos + 4 + content_len {
+                                let body = &buf[pos + 4..pos + 4 + content_len];
+                                let ts: u64 = hdr_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("x-shield-timestamp") {
+                                            v.trim().parse().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                let sig = hdr_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("x-shield-signature") {
+                                            Some(v.trim().to_string())
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or_default();
+                                let expected = sign_webhook_payload(&sec, ts, body);
+                                assert_eq!(sig, expected, "TLS webhook HMAC mismatch");
+                                let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+                                rec.lock().unwrap().push(v);
+                                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                                    .await
+                                    .unwrap();
+                                tls.shutdown().await.unwrap();
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let sink = WebhookBlockSink::new_with_roots(
+            &format!("https://localhost:{}/waf-hook", addr.port()),
+            secret,
+            2_000,
+            10,
+            roots,
+        )
+        .unwrap();
+        // Verify Debug never leaks the secret
+        let dbg = format!("{sink:?}");
+        assert!(!dbg.contains("https-webhook-secret-v2"));
+
+        sink.upsert_block("203.0.113.77", now_secs() + 60)
+            .await
+            .unwrap();
+        sink.delete_blocks(&["203.0.113.77".to_string()])
+            .await
+            .unwrap();
+
+        let events = received.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["action"], "upsert");
+        assert_eq!(events[0]["entries"][0]["source"], "203.0.113.77");
+        assert_eq!(events[1]["action"], "delete");
+        assert_eq!(events[1]["sources"][0], "203.0.113.77");
+
+        srv.abort();
     }
 }

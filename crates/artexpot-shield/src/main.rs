@@ -4,7 +4,9 @@
 use artexpot_proto::state::read_secret_file;
 use artexpot_shield::canary::load_or_create_canary_key;
 use artexpot_shield::config::{ConfigManager, ShieldConfig, SinkKind};
-use artexpot_shield::engine::ShieldEngine;
+use artexpot_shield::engine::{ShieldEngine, spawn_config_watcher};
+#[cfg(unix)]
+use artexpot_shield::engine::spawn_sighup_reloader;
 use artexpot_shield::http::{edge_router, internal_router, router};
 use artexpot_shield::sink::{
     BlockCoordinator, LocalBlockSink, NoopSink, WafBlockSink, WebhookBlockSink,
@@ -143,6 +145,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Arc::new(
         ShieldEngine::new(config_mgr, store, coord, canary_key).with_internal_token(internal_token),
     );
+
+    // Live shield.json hot-reload: background mtime/size watcher (2s) + Unix SIGHUP
+    let _watcher = spawn_config_watcher(
+        Arc::clone(&engine),
+        config_path.clone(),
+        Duration::from_secs(2),
+    );
+    #[cfg(unix)]
+    let _sighup = spawn_sighup_reloader(Arc::clone(&engine), config_path);
 
     if let Some(internal_addr) = args.internal_listen {
         let edge_listener = tokio::net::TcpListener::bind(args.listen).await?;
