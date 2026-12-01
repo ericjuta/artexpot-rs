@@ -484,6 +484,12 @@ jobs:
                   "Authorization": "Bearer secret-token",
                   "X-API-Key": "secret-api-key",
                   "X-Shield-Verified-Bot": "1",
+                  "X-Shield-Original-Uri": "/",
+                  "X-Shield-Edge-Ts": "1700000000",
+                  "X-Shield-Nonce": "spoofed-edge-nonce",
+                  "X-Shield-Edge-Sig": "sha256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                  "X-Shield-S3-Timestamp": "1700000000",
+                  "X-Shield-S3-Signature": "sha256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
               }
               st_js, _, txt_js = req("GET", "/__shield/watch.js", headers=spoof_hdrs)
               assert st_js == 200 and '"origin"' not in txt_js and "beacon" in txt_js, f"{name} watch.js failed: {st_js}"

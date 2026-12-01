@@ -196,7 +196,7 @@ pub fn verify_s3_bridge_request(
     let Ok(ts) = ts_str.parse::<i64>() else {
         return false;
     };
-    if (now - ts).abs() > S3_BRIDGE_MAX_SKEW_SECS {
+    if now.abs_diff(ts) > (S3_BRIDGE_MAX_SKEW_SECS as u64) {
         return false;
     }
     let Some(sig_str) = sig_header.map(str::trim) else {
@@ -258,7 +258,7 @@ pub fn verify_edge_signature(
 ) -> Option<String> {
     let ts_str = ts_header?.trim();
     let ts = ts_str.parse::<i64>().ok()?;
-    if (now - ts).abs() > EDGE_AUTH_MAX_SKEW_SECS {
+    if now.abs_diff(ts) > (EDGE_AUTH_MAX_SKEW_SECS as u64) {
         return None;
     }
     let nonce = nonce_header?.trim();
@@ -431,5 +431,47 @@ mod tests {
             ts,
         )
         .is_none());
+    }
+
+    #[test]
+    fn extreme_i64_timestamps_reject_cleanly_without_overflow() {
+        let key = generate_canary_key();
+        let secret = b"edge-parity-secret-v2";
+        let now = 1_764_547_200i64;
+        let body = br#"{"source":"203.0.113.42","cred_src":"shield_hmac:a1b2c3d4"}"#;
+
+        for extreme in [i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX - 1] {
+            let ts_s = extreme.to_string();
+            let s3_sig = sign_s3_bridge_request(&key, extreme, body);
+            assert!(
+                !verify_s3_bridge_request(&key, Some(&ts_s), Some(&s3_sig), body, now),
+                "S3 bridge must reject extreme timestamp {extreme} without overflow"
+            );
+
+            let edge_sig = sign_edge_request(
+                secret,
+                extreme,
+                "deadbeef01020304",
+                "GET",
+                "/.env",
+                "203.0.113.42",
+                false,
+            );
+            assert!(
+                verify_edge_signature(
+                    secret,
+                    Some(&ts_s),
+                    Some("deadbeef01020304"),
+                    Some(&edge_sig),
+                    "GET",
+                    "/.env",
+                    "203.0.113.42",
+                    false,
+                    now,
+                )
+                .is_none(),
+                "edge auth must reject extreme timestamp {extreme} without overflow"
+            );
+        }
     }
 }
