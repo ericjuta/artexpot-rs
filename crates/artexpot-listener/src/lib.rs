@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -78,9 +79,28 @@ pub struct ReplayCache {
 
 impl ReplayCache {
     pub fn load(path: PathBuf, window_secs: i64) -> io::Result<Self> {
+        Self::load_inner(path, window_secs, None)
+    }
+
+    /// Load replay cache with a trace recorder attached. When reloading an existing
+    /// persisted replay file (daemon restart), emits the `Restart` transition.
+    pub fn load_with_trace(
+        path: PathBuf,
+        window_secs: i64,
+        trace: Arc<TraceRecorder>,
+    ) -> io::Result<Self> {
+        Self::load_inner(path, window_secs, Some(trace))
+    }
+
+    fn load_inner(
+        path: PathBuf,
+        window_secs: i64,
+        trace: Option<Arc<TraceRecorder>>,
+    ) -> io::Result<Self> {
         let mut seen = HashMap::new();
         let now = now_secs();
-        if path.exists() {
+        let existed = path.exists();
+        if existed {
             let f = File::open(&path)?;
             for line in BufReader::new(f).lines() {
                 let line = line?;
@@ -92,12 +112,21 @@ impl ReplayCache {
                     seen.insert(key.to_string(), exp);
                 }
             }
+            if let Some(ref tr) = trace {
+                tr.record_action(
+                    "Restart",
+                    json!({
+                        "sessState": "closed",
+                        "logOpen": false,
+                    }),
+                );
+            }
         }
         Ok(Self {
             path,
             window_secs,
             seen: Mutex::new(seen),
-            trace: None,
+            trace,
         })
     }
 
@@ -151,6 +180,15 @@ impl ReplayCache {
             let _ = writeln!(f, "{key_hex} {expiry}");
             let _ = f.sync_all();
         }
+        if let Some(ref tr) = self.trace {
+            tr.record_action(
+                "AcceptHello",
+                json!({
+                    "sessState": "lingering",
+                    "logOpen": true,
+                }),
+            );
+        }
         Ok(hello[24])
     }
 }
@@ -164,6 +202,7 @@ struct TranscriptInner {
 
 pub struct GuardedTranscript {
     inner: Mutex<TranscriptInner>,
+    trace: Option<Arc<TraceRecorder>>,
 }
 
 impl GuardedTranscript {
@@ -178,7 +217,23 @@ impl GuardedTranscript {
                 size: 0,
                 closed: false,
             }),
+            trace: None,
         })
+    }
+
+    pub fn with_trace(mut self, trace: Arc<TraceRecorder>) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
+    /// Acquire a shared control-path reference while the session is open.
+    pub fn acquire_ctl_ref(self: &Arc<Self>) -> Arc<Self> {
+        if !self.is_closed()
+            && let Some(ref tr) = self.trace
+        {
+            tr.record_action("CtlGrabRef", json!({ "ctlState": "has_ref" }));
+        }
+        Arc::clone(self)
     }
 
     /// Write a note if and only if the session is still open. Never writes after close.
@@ -187,6 +242,12 @@ impl GuardedTranscript {
             return false;
         };
         if g.closed {
+            if let Some(ref tr) = self.trace {
+                tr.record_action(
+                    "CtlAcquireAndWrite",
+                    json!({ "ctlState": "idle", "writeAfterClose": false }),
+                );
+            }
             return false;
         }
         if let Some(ref mut f) = g.file {
@@ -203,6 +264,12 @@ impl GuardedTranscript {
             return 0;
         };
         if g.closed {
+            if let Some(ref tr) = self.trace {
+                tr.record_action(
+                    "CtlAcquireAndWrite",
+                    json!({ "ctlState": "idle", "writeAfterClose": false }),
+                );
+            }
             return 0;
         }
         let allowed = MAX_TRANSCRIPT_BYTES.saturating_sub(g.size);
@@ -222,11 +289,27 @@ impl GuardedTranscript {
             return 0;
         };
         if !g.closed {
+            if let Some(ref tr) = self.trace {
+                tr.record_action(
+                    "ServeBeginClose",
+                    json!({ "sessState": "closing", "sessLock": "serve" }),
+                );
+            }
             if let Some(ref mut f) = g.file {
                 let _ = f.flush();
             }
             g.file = None;
             g.closed = true;
+            if let Some(ref tr) = self.trace {
+                tr.record_action(
+                    "ServeFinishClose",
+                    json!({
+                        "sessState": "closed",
+                        "logOpen": false,
+                        "sessLock": "free",
+                    }),
+                );
+            }
         }
         g.size
     }
@@ -262,9 +345,29 @@ pub fn ip_in_allowlist(ip: IpAddr, nets: &[IpNet]) -> bool {
     nets.iter().any(|n| n.contains(&normalized))
 }
 
-/// Generate a self-signed P-256 certificate, private key PEM, and SHA-256 certificate pin hex.
+/// Write sensitive key/token material with mode `0o600` (no world/group readable window).
+pub fn write_secret_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(content)?;
+    f.sync_all()?;
+    drop(f);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Generate a self-signed P-256 certificate, private key PEM (`0o600`), and SHA-256 pin hex.
+/// Sets `0o700` permissions on `dir`.
 pub fn generate_self_signed_tls(dir: &Path) -> Result<(PathBuf, PathBuf, String), ListenerError> {
     fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     let cert_path = dir.join("fullchain.pem");
     let key_path = dir.join("privkey.pem");
     let pin_path = dir.join("pin.hex");
@@ -280,7 +383,7 @@ pub fn generate_self_signed_tls(dir: &Path) -> Result<(PathBuf, PathBuf, String)
     let pin_hex = hex::encode(sha256(&[cert.der().as_ref()]));
 
     fs::write(&cert_path, cert.pem())?;
-    fs::write(&key_path, key_pair.serialize_pem())?;
+    write_secret_file(&key_path, key_pair.serialize_pem().as_bytes())?;
     fs::write(&pin_path, format!("{pin_hex}\n"))?;
     Ok((cert_path, key_path, pin_hex))
 }
@@ -560,8 +663,189 @@ mod tests {
         assert!(!ip_in_allowlist("192.0.2.1".parse().unwrap(), &nets));
 
         let tmp = tempdir().unwrap();
-        let (cert, key, pin) = generate_self_signed_tls(tmp.path()).unwrap();
+        let tls_dir = tmp.path().join("tls");
+        let (cert, key, pin) = generate_self_signed_tls(&tls_dir).unwrap();
         assert_eq!(pin.len(), 64);
+        assert_eq!(
+            fs::metadata(&tls_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let tok = tmp.path().join("link.token");
+        write_secret_file(&tok, b"secret-token\n").unwrap();
+        assert_eq!(
+            fs::metadata(&tok).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(build_tls_acceptor(&cert, &key).is_ok());
+    }
+
+    #[tokio::test]
+    async fn live_tls_loopback_probe_seen_and_recorded() {
+        let tmp = tempdir().unwrap();
+        let tls_dir = tmp.path().join("tls");
+        let (cert_path, key_path, _) = generate_self_signed_tls(&tls_dir).unwrap();
+        let acceptor = build_tls_acceptor(&cert_path, &key_path).unwrap();
+
+        // Build TLS client trusting the generated self-signed certificate for "localhost"
+        let mut roots = rustls::RootCertStore::empty();
+        let certs: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut BufReader::new(File::open(&cert_path).unwrap()))
+                .collect::<Result<_, _>>()
+                .unwrap();
+        for c in certs {
+            roots.add(c).unwrap();
+        }
+        let client_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+
+        let link_key = [0x5Au8; 32];
+
+        // Server 1: allowlist includes loopback 127.0.0.0/8 (tests probe, recorded, and replay probe)
+        let log_dir_1 = tmp.path().join("logs1");
+        let replay_1 = Arc::new(
+            ReplayCache::load(log_dir_1.join("seen_hellos.log"), HELLO_WINDOW_SECS).unwrap(),
+        );
+        let cfg_1 = Arc::new(ListenerConfig {
+            link_key: link_key.to_vec(),
+            log_dir: log_dir_1.clone(),
+            allowlist: parse_allowlist("127.0.0.0/8\n"),
+            probe_hold: Duration::from_millis(40),
+            passive_linger: Duration::from_millis(150),
+            replay_cache: replay_1,
+        });
+        let listener_1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_1 = listener_1.local_addr().unwrap();
+        let srv_1 = tokio::spawn(serve(listener_1, acceptor.clone(), cfg_1));
+
+        // (a) Invalid hello -> 0 bytes returned, logged as state="probe"
+        {
+            let tcp = TcpStream::connect(addr_1).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            tls.write_all(&[0u8; HELLO_LEN]).await.unwrap();
+            tls.flush().await.unwrap();
+            let mut resp = Vec::new();
+            let _ = tls.read_to_end(&mut resp).await;
+            assert!(resp.is_empty(), "invalid hello must receive 0 bytes");
+        }
+
+        // (c) Valid allowlisted hello -> receives 0x01 ack, records telemetry transcript, state="recorded"
+        let valid_hello = build_hello(&link_key, now_secs(), [0x22u8; 16], b'i');
+        {
+            let tcp = TcpStream::connect(addr_1).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            tls.write_all(&valid_hello).await.unwrap();
+            tls.flush().await.unwrap();
+            let mut ack = [0u8; 1];
+            tls.read_exact(&mut ack).await.unwrap();
+            assert_eq!(ack, [0x01], "allowlisted valid hello must receive 0x01 ack");
+            tls.write_all(b"defensive-telemetry-banner\n")
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            let _ = tls.shutdown().await;
+        }
+
+        // (a2) Replayed valid hello -> 0 bytes returned, logged as state="probe"
+        {
+            let tcp = TcpStream::connect(addr_1).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            tls.write_all(&valid_hello).await.unwrap();
+            tls.flush().await.unwrap();
+            let mut resp = Vec::new();
+            let _ = tls.read_to_end(&mut resp).await;
+            assert!(resp.is_empty(), "replayed hello must receive 0 bytes");
+        }
+
+        // Wait briefly for handlers to finish flushing sessions.jsonl
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        srv_1.abort();
+
+        let lines_1: Vec<Value> = fs::read_to_string(log_dir_1.join("sessions.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let probe_count = lines_1
+            .iter()
+            .filter(|v| v["state"].as_str() == Some("probe"))
+            .count();
+        assert_eq!(
+            probe_count, 2,
+            "both invalid and replayed hellos must log state=probe"
+        );
+        let recorded = lines_1
+            .iter()
+            .find(|v| v["state"].as_str() == Some("recorded"))
+            .expect("allowlisted valid hello must log state=recorded");
+        let rec_sid = recorded["id"].as_str().unwrap();
+        assert_eq!(
+            recorded["bytes_received"].as_u64(),
+            Some(b"defensive-telemetry-banner\n".len() as u64)
+        );
+        let opened = lines_1
+            .iter()
+            .find(|v| v["state"].as_str() == Some("open") && v["id"].as_str() == Some(rec_sid))
+            .expect("allowlisted valid hello must log state=open with transcript path");
+        let transcript_path = PathBuf::from(opened["transcript"].as_str().unwrap());
+        let transcript_data = fs::read_to_string(&transcript_path).unwrap();
+        assert!(
+            transcript_data.contains("defensive-telemetry-banner"),
+            "transcript must record peer telemetry bytes"
+        );
+
+        // Server 2: allowlist excludes loopback (198.51.100.0/24) -> valid hello logs state="seen" and sends 0 bytes
+        let log_dir_2 = tmp.path().join("logs2");
+        let replay_2 = Arc::new(
+            ReplayCache::load(log_dir_2.join("seen_hellos.log"), HELLO_WINDOW_SECS).unwrap(),
+        );
+        let cfg_2 = Arc::new(ListenerConfig {
+            link_key: link_key.to_vec(),
+            log_dir: log_dir_2.clone(),
+            allowlist: parse_allowlist("198.51.100.0/24\n"),
+            probe_hold: Duration::from_millis(40),
+            passive_linger: Duration::from_millis(150),
+            replay_cache: replay_2,
+        });
+        let listener_2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_2 = listener_2.local_addr().unwrap();
+        let srv_2 = tokio::spawn(serve(listener_2, acceptor, cfg_2));
+
+        let seen_hello = build_hello(&link_key, now_secs(), [0x33u8; 16], b'b');
+        {
+            let tcp = TcpStream::connect(addr_2).await.unwrap();
+            let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.unwrap();
+            tls.write_all(&seen_hello).await.unwrap();
+            tls.flush().await.unwrap();
+            let mut resp = Vec::new();
+            let _ = tls.read_to_end(&mut resp).await;
+            assert!(
+                resp.is_empty(),
+                "non-allowlisted valid hello must receive 0 bytes"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        srv_2.abort();
+
+        let lines_2: Vec<Value> = fs::read_to_string(log_dir_2.join("sessions.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            lines_2.iter().any(|v| v["state"].as_str() == Some("seen")
+                && v["origin"].as_str() == Some("build-backend")),
+            "valid hello outside allowlist must log state=seen"
+        );
     }
 }

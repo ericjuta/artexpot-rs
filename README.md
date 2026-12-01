@@ -44,13 +44,20 @@ crates/
 
 ## Verification & Testing
 
+**Prerequisite:** Both `specs/verify.sh` and the live TLA+ trace conformance tests in `cargo test --workspace` require the [`everystate`](https://www.npmjs.com/package/everystate) CLI (Node.js 22+):
+
+```sh
+npm i -g everystate
+# Or point to a custom binary path via EVERYSTATE_BIN=/path/to/everystate
+```
+
 Run the TLA+ model checks (3 exhaustive fixed models + 6 upstream bug reproductions):
 
 ```sh
 sh specs/verify.sh
 ```
 
-Run all Rust unit tests, integration tests, live `everystate conform` trace conformance tests, and strict Clippy lints:
+Run all Rust unit tests, live TCP/TLS/HTTP & cross-process `flock` integration tests, live `everystate conform` trace conformance tests, and strict Clippy lints:
 
 ```sh
 cargo test --workspace

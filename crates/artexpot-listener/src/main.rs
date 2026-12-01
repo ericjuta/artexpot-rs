@@ -1,11 +1,12 @@
 use artexpot_listener::{
     DEFAULT_PROBE_HOLD_SECS, HELLO_WINDOW_SECS, ListenerConfig, ReplayCache, build_tls_acceptor,
-    generate_self_signed_tls, parse_allowlist, serve,
+    generate_self_signed_tls, parse_allowlist, serve, write_secret_file,
 };
 use clap::Parser;
 use rand::RngCore;
 use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +34,7 @@ struct Args {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     fs::create_dir_all(&args.conf_dir)?;
+    fs::set_permissions(&args.conf_dir, fs::Permissions::from_mode(0o700))?;
     fs::create_dir_all(&args.log_dir)?;
 
     let tls_dir = args.conf_dir.join("tls");
@@ -49,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
-        fs::write(&token_path, format!("{}\n", hex::encode(key)))?;
+        write_secret_file(&token_path, format!("{}\n", hex::encode(key)).as_bytes())?;
         key.to_vec()
     };
 

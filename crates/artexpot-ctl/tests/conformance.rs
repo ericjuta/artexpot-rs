@@ -49,7 +49,12 @@ fn assert_trace_conforms(spec_file: &str, cfg_file: &str, trace_path: &Path) {
         .arg(trace_path)
         .arg(specs.join(spec_file))
         .output()
-        .unwrap_or_else(|e| panic!("failed to run `{}`: {e}", bin.display()));
+        .unwrap_or_else(|e| {
+            panic!(
+                "failed to run `{}`: {e}\nInstall everystate with `npm i -g everystate` or set EVERYSTATE_BIN=/path/to/everystate",
+                bin.display()
+            )
+        });
 
     assert!(
         output.status.success(),
@@ -177,15 +182,18 @@ fn live_session_server_conforms_to_tla_spec() {
 #[test]
 fn live_canary_handshake_conforms_to_tla_spec() {
     let dir = tempdir().unwrap();
-    let store = StateStore::new(dir.path().join("v2"));
+    let trace_path = dir.path().join("handshake_trace.jsonl");
+    let recorder = Arc::new(TraceRecorder::create(&trace_path).unwrap());
+
+    let store = StateStore::new(dir.path().join("v2")).with_trace(Arc::clone(&recorder));
     let s_pub = store.init("/v2/telemetry", 3600).unwrap();
 
-    // Active gen 1 registration
+    // Active gen 1 registration (non-force initial state)
     store.register("selftest-hs-01", 3600, 1, false).unwrap();
-    let engine = SessionEngine::load(store.clone(), b"inert".to_vec()).unwrap();
+    let engine = SessionEngine::load(store.clone(), b"inert".to_vec())
+        .unwrap()
+        .with_trace(Arc::clone(&recorder));
 
-    let trace_path = dir.path().join("handshake_trace.jsonl");
-    let recorder = TraceRecorder::create(&trace_path).unwrap();
     recorder.record_init(json!({
         "now": 0,
         "regState": "active",
@@ -195,49 +203,30 @@ fn live_canary_handshake_conforms_to_tla_spec() {
         "lostForceReg": false,
     }));
 
-    // Client c1 performs one-shot handshake (serialized under flock)
+    // Client c1 performs one-shot handshake (serialized under flock);
+    // production SessionEngine emits HandshakeLoad + HandshakeCommit.
     let (hs_req, _x_priv, _a_bytes, _z) =
         LoopbackClient::build_handshake("selftest-hs-01", &s_pub).unwrap();
     let reply = engine.handle_frame("POST", &hs_req, "127.0.0.1", "ua");
     assert!(reply.is_some());
 
-    recorder.record_action(
-        "HandshakeLoad",
-        json!({ "hsPhase": "loaded", "hsClient": "c1", "seenA": ["c1"] }),
-    );
-    recorder.record_action(
-        "HandshakeCommit",
-        json!({
-            "hsPhase": "idle",
-            "regUsed": 1,
-            "zombieResurrection": false,
-            "lostForceReg": false,
-        }),
-    );
-
-    // Replay of exact same DH public value A is rejected
+    // Replay of exact same DH public value A is rejected;
+    // production SessionEngine emits HandshakeRejectReplay.
     assert!(
         engine
             .handle_frame("POST", &hs_req, "127.0.0.1", "ua")
             .is_none(),
         "replayed DH A must be rejected"
     );
-    recorder.record_action("HandshakeRejectReplay", json!({ "regUsed": 1 }));
 
-    // Operator unregisters under flock
+    // Operator unregisters under flock; production StateStore emits Unregister.
     assert!(store.unregister("selftest-hs-01").unwrap());
-    recorder.record_action(
-        "Unregister",
-        json!({ "regState": "absent", "zombieResurrection": false }),
-    );
 
-    // Operator force-registers fresh generation under flock
+    // Operator force-registers fresh generation under flock;
+    // production StateStore persists monotonic gen=2 and emits ForceRegister.
     let reg2 = store.register("selftest-hs-01", 3600, 1, true).unwrap();
     assert_eq!(reg2.used, 0);
-    recorder.record_action(
-        "ForceRegister",
-        json!({ "regState": "active", "regGen": 2, "regUsed": 0, "lostForceReg": false }),
-    );
+    assert_eq!(reg2.generation, 2);
 
     assert_trace_conforms(
         "CanaryHandshake.tla",
@@ -256,7 +245,7 @@ fn live_tls_listener_conforms_to_tla_spec() {
     let hello = build_hello(link_key, now, [0x42; 16], 1);
 
     let trace_path = dir.path().join("tls_trace.jsonl");
-    let recorder = TraceRecorder::create(&trace_path).unwrap();
+    let recorder = Arc::new(TraceRecorder::create(&trace_path).unwrap());
     recorder.record_init(json!({
         "now": 0,
         "seenMem": [],
@@ -266,59 +255,139 @@ fn live_tls_listener_conforms_to_tla_spec() {
         "writeAfterClose": false,
     }));
 
-    // Accept hello h1 and open guarded transcript
-    let cache = ReplayCache::load(cache_path.clone(), 120).unwrap();
+    // Accept hello h1 and open guarded transcript;
+    // production ReplayCache emits AcceptHello.
+    let cache =
+        ReplayCache::load_with_trace(cache_path.clone(), 120, Arc::clone(&recorder)).unwrap();
     assert_eq!(cache.verify_and_record(link_key, &hello, now), Ok(1));
-    let transcript = Arc::new(GuardedTranscript::open(&log_path).unwrap());
+    let transcript = Arc::new(
+        GuardedTranscript::open(&log_path)
+            .unwrap()
+            .with_trace(Arc::clone(&recorder)),
+    );
     assert!(!transcript.is_closed());
 
-    recorder.record_action(
-        "AcceptHello",
-        json!({
-            "seenMem": ["h1"],
-            "seenDisk": ["h1"],
-            "sessState": "lingering",
-            "logOpen": true,
-        }),
-    );
+    // Control handler grabs Arc reference while session is lingering;
+    // production GuardedTranscript emits CtlGrabRef.
+    let ctl_ref = transcript.acquire_ctl_ref();
 
-    // Control handler grabs Arc reference while session is lingering
-    let ctl_ref = Arc::clone(&transcript);
-    recorder.record_action("CtlGrabRef", json!({ "ctlState": "has_ref" }));
-
-    // Serve begins and finishes guarded close
-    recorder.record_action(
-        "ServeBeginClose",
-        json!({ "sessState": "closing", "sessLock": "serve" }),
-    );
+    // Serve closes guarded transcript;
+    // production GuardedTranscript emits ServeBeginClose + ServeFinishClose.
     transcript.close();
     assert!(transcript.is_closed());
-    recorder.record_action(
-        "ServeFinishClose",
-        json!({ "sessState": "closed", "logOpen": false, "sessLock": "free" }),
-    );
 
-    // Control handler attempts write after close -> safely rejected (0 bytes written)
+    // Control handler attempts write after close -> safely rejected (0 bytes written);
+    // production GuardedTranscript emits CtlAcquireAndWrite.
     assert_eq!(ctl_ref.write_peer_bytes(b"late-write"), 0);
-    recorder.record_action(
-        "CtlAcquireAndWrite",
-        json!({ "ctlState": "idle", "writeAfterClose": false }),
-    );
 
-    // Simulate daemon restart: drop cache, reopen from disk -> h1 still rejected!
+    // Simulate daemon restart: drop cache, reopen from disk ->
+    // production ReplayCache emits Restart and still rejects replayed hello h1.
     drop(cache);
-    let restarted = ReplayCache::load(cache_path, 120).unwrap();
+    let restarted = ReplayCache::load_with_trace(cache_path, 120, Arc::clone(&recorder)).unwrap();
     assert_eq!(
         restarted.verify_and_record(link_key, &hello, now + 1),
         Err("replayed hello"),
         "restarted daemon must still reject replayed hello h1"
     );
-    recorder.record_action(
-        "Restart",
-        json!({ "seenMem": ["h1"], "seenDisk": ["h1"], "sessState": "closed", "logOpen": false }),
-    );
 
     assert_trace_conforms("TlsListener.tla", "TlsListenerFixed.cfg", &trace_path);
+}
+
+#[test]
+fn cross_process_flock_handshake_vs_cli_concurrency() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    let v2 = state.join("c2").join("v2");
+    let ctl = env!("CARGO_BIN_EXE_artexpot-ctl");
+
+    let store = StateStore::new(&v2);
+    let s_pub = store.init("/v2/telemetry", 3600).unwrap();
+    let engine = Arc::new(SessionEngine::load(store.clone(), b"inert".to_vec()).unwrap());
+
+    // Phase A: concurrent handshakes vs child-process `artexpot-ctl unregister`
+    // Invariant (NoZombieRegistration): once unregister succeeds, registration is NEVER resurrected.
+    for i in 0..10u32 {
+        let canary = format!("selftest-unreg-{i:02}");
+        store.register(&canary, 3600, 4, false).unwrap();
+        let (hs1, _, _, _) = LoopbackClient::build_handshake(&canary, &s_pub).unwrap();
+        let (hs2, _, _, _) = LoopbackClient::build_handshake(&canary, &s_pub).unwrap();
+
+        let eng = Arc::clone(&engine);
+        let t_hs = std::thread::spawn(move || {
+            let _ = eng.handle_frame("POST", &hs1, "127.0.0.1", "race-1");
+            let _ = eng.handle_frame("POST", &hs2, "127.0.0.1", "race-2");
+        });
+
+        let out = Command::new(ctl)
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["unregister", &canary])
+            .output()
+            .expect("spawn artexpot-ctl unregister");
+        assert!(
+            out.status.success(),
+            "unregister failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        t_hs.join().unwrap();
+
+        assert!(
+            store
+                .list_registrations()
+                .unwrap()
+                .iter()
+                .all(|r| r.canary != canary),
+            "zombie resurrection detected for {canary} after cross-process unregister"
+        );
+    }
+
+    // Phase B: concurrent handshake vs child-process `artexpot-ctl register --force`
+    // Invariant (NoLostForceRegister): gen-2 force registration (max=5) is NEVER clobbered by gen-1 handshake.
+    for i in 0..10u32 {
+        let canary = format!("selftest-force-{i:02}");
+        store.register(&canary, 3600, 1, false).unwrap();
+        let (hs, _, _, _) = LoopbackClient::build_handshake(&canary, &s_pub).unwrap();
+
+        let eng = Arc::clone(&engine);
+        let t_hs = std::thread::spawn(move || {
+            let _ = eng.handle_frame("POST", &hs, "127.0.0.1", "race-force");
+        });
+
+        let out = Command::new(ctl)
+            .arg("--state-dir")
+            .arg(&state)
+            .args([
+                "register", &canary, "--ttl", "3600", "--max", "5", "--force",
+            ])
+            .output()
+            .expect("spawn artexpot-ctl register --force");
+        assert!(
+            out.status.success(),
+            "register --force failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        t_hs.join().unwrap();
+
+        let reg = store
+            .list_registrations()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.canary == canary)
+            .expect("force-registered canary must exist");
+        assert_eq!(
+            reg.generation, 2,
+            "lost force-registration generation for {canary}"
+        );
+        assert_eq!(
+            reg.max, 5,
+            "force-registered max=5 was clobbered by stale handshake for {canary}"
+        );
+        assert!(
+            reg.used <= 1,
+            "unexpected used count {} for {canary}",
+            reg.used
+        );
+    }
 }
 
 #[test]
