@@ -1,0 +1,16 @@
+[package]
+name = "artexpot-ctl"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+artexpot-proto = { path = "../artexpot-proto" }
+clap.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+artexpot-listener = { path = "../artexpot-listener" }
+base64.workspace = true
+tempfile.workspace = true

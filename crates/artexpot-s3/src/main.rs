@@ -1,0 +1,38 @@
+use artexpot_s3::{DEFAULT_MTIME_SECS, S3Config, S3Credential, router};
+use clap::Parser;
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "artexpot-s3",
+    about = "Read-only MinIO-persona S3 decoy object store"
+)]
+struct Args {
+    #[arg(long, default_value = "127.0.0.1:18090")]
+    listen: SocketAddr,
+    #[arg(long)]
+    root: PathBuf,
+    #[arg(long)]
+    creds_json: PathBuf,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let creds: HashMap<String, S3Credential> =
+        serde_json::from_slice(&fs::read(&args.creds_json)?)?;
+    let cfg = Arc::new(S3Config {
+        root: args.root,
+        creds,
+        mtime_secs: DEFAULT_MTIME_SECS,
+    });
+    let app = router(cfg);
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    println!("artexpot-s3 listening on {}", listener.local_addr()?);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
