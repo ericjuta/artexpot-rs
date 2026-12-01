@@ -19,7 +19,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use serde::Deserialize;
 use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -47,6 +47,15 @@ pub fn router(engine: Arc<ShieldEngine>) -> Router {
         .with_state(state)
 }
 
+async fn handle_edge_internal_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [("x-robots-tag", "noindex, nofollow")],
+        "Not Found\n",
+    )
+        .into_response()
+}
+
 /// Edge/decoy-only router (used on `--listen` when `--internal-listen` is configured).
 /// Never exposes `/internal/shield/status`, `/internal/shield/s3-canary-hit`, or `/metrics`.
 pub fn edge_router(engine: Arc<ShieldEngine>) -> Router {
@@ -56,6 +65,12 @@ pub fn edge_router(engine: Arc<ShieldEngine>) -> Router {
     };
     Router::new()
         .route("/internal/shield/check", get(handle_ext_authz_check))
+        .route("/internal/shield/status", any(handle_edge_internal_not_found))
+        .route(
+            "/internal/shield/s3-canary-hit",
+            any(handle_edge_internal_not_found),
+        )
+        .route("/metrics", any(handle_edge_internal_not_found))
         .fallback(handle_shield_request)
         .with_state(state)
 }
@@ -650,22 +665,21 @@ mod tests {
         let edge = edge_router(Arc::clone(&eng));
         let internal = internal_router(Arc::clone(&eng));
 
-        let edge_metrics = edge
-            .clone()
-            .oneshot(req_with_peer(
-                Method::GET,
-                "/metrics",
-                "127.0.0.1:4444",
-                &[],
-                b"",
-            ))
-            .await
-            .unwrap();
-        let body = axum::body::to_bytes(edge_metrics.into_body(), 4096)
-            .await
-            .unwrap();
-        let text = String::from_utf8(body.to_vec()).unwrap();
-        assert!(!text.contains("artexpot_shield_active_sessions"));
+        for (method, path) in [
+            (Method::GET, "/internal/shield/status"),
+            (Method::GET, "/metrics"),
+            (Method::POST, "/internal/shield/s3-canary-hit"),
+        ] {
+            let resp = edge
+                .clone()
+                .oneshot(req_with_peer(method, path, "127.0.0.1:4444", &[], b""))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "edge path {path}");
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(!text.contains("artexpot_shield_active_sessions"));
+        }
 
         let internal_metrics = internal
             .oneshot(req_with_peer(

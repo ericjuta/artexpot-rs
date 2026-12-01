@@ -11,8 +11,8 @@ use crate::maze::DecoyMaze;
 use crate::sensor::SensorAssets;
 use crate::sink::{BlockCoordinator, SinkError};
 use crate::store::{BudgetDecision, DecoySessionStore, ShieldEvent, SourceTrapState, now_secs};
+use artexpot_proto::state::format_utc_rfc3339_now;
 use artexpot_proto::trace::TraceRecorder;
-use chrono::Utc;
 use http::{HeaderMap, Method, StatusCode};
 use rand::RngCore;
 use serde_json::json;
@@ -382,7 +382,7 @@ impl ShieldEngine {
             );
         }
         let _ = self.store.append_event(&ShieldEvent {
-            ts: Utc::now().to_rfc3339(),
+            ts: format_utc_rfc3339_now(),
             request_id: next_request_id(),
             source: source.to_string(),
             method: "S3".to_string(),
@@ -480,7 +480,7 @@ impl ShieldEngine {
                     None => true,
                 };
                 let _ = self.store.append_event(&ShieldEvent {
-                    ts: Utc::now().to_rfc3339(),
+                    ts: format_utc_rfc3339_now(),
                     request_id: req_id.clone(),
                     source: source.to_string(),
                     method: method.as_str().to_string(),
@@ -544,7 +544,7 @@ impl ShieldEngine {
                 );
             }
             let _ = self.store.append_event(&ShieldEvent {
-                ts: Utc::now().to_rfc3339(),
+                ts: format_utc_rfc3339_now(),
                 request_id: req_id.to_string(),
                 source: source.to_string(),
                 method: method.as_str().to_string(),
@@ -588,7 +588,7 @@ impl ShieldEngine {
             self.store.consume_budget(source, now_secs())
         {
             let _ = self.store.append_event(&ShieldEvent {
-                ts: Utc::now().to_rfc3339(),
+                ts: format_utc_rfc3339_now(),
                 request_id: req_id.to_string(),
                 source: source.to_string(),
                 method: method.as_str().to_string(),
@@ -629,7 +629,7 @@ impl ShieldEngine {
         }
 
         let _ = self.store.append_event(&ShieldEvent {
-            ts: Utc::now().to_rfc3339(),
+            ts: format_utc_rfc3339_now(),
             request_id: req_id.to_string(),
             source: source.to_string(),
             method: method.as_str().to_string(),
@@ -684,7 +684,7 @@ impl ShieldEngine {
                 );
             }
             let _ = self.store.append_event(&ShieldEvent {
-                ts: Utc::now().to_rfc3339(),
+                ts: format_utc_rfc3339_now(),
                 request_id: req_id.to_string(),
                 source: source.to_string(),
                 method: method.as_str().to_string(),
@@ -776,7 +776,7 @@ impl ShieldEngine {
         }
 
         let _ = self.store.append_event(&ShieldEvent {
-            ts: Utc::now().to_rfc3339(),
+            ts: format_utc_rfc3339_now(),
             request_id: req_id.to_string(),
             source: source.to_string(),
             method: method.as_str().to_string(),
@@ -814,7 +814,7 @@ impl ShieldEngine {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
         let _ = self.store.append_event(&ShieldEvent {
-            ts: Utc::now().to_rfc3339(),
+            ts: format_utc_rfc3339_now(),
             request_id: req_id.to_string(),
             source: source.to_string(),
             method: method.as_str().to_string(),

@@ -11,9 +11,10 @@
 //! - Strictly passive: no shell commands are ever transmitted to connecting peers.
 
 use artexpot_proto::crypto::{ct_eq, hmac_sha256, sha256};
-use artexpot_proto::state::{FileLock, append_jsonl_default};
+use artexpot_proto::state::{
+    FileLock, append_jsonl_default, format_utc_compact_now, format_utc_rfc3339_now,
+};
 use artexpot_proto::trace::TraceRecorder;
-use chrono::Utc;
 use ipnet::IpNet;
 use rand::RngCore;
 use rustls::pki_types::pem::PemObject;
@@ -61,7 +62,7 @@ pub fn now_secs() -> i64 {
 }
 
 fn now_iso() -> String {
-    Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    format_utc_rfc3339_now()
 }
 
 /// Build a valid 57-byte authenticated hello packet (`ts(8) || nonce(16) || origin(1) || hmac(32)`).
@@ -560,7 +561,7 @@ fn new_session_id() -> String {
     rand::thread_rng().fill_bytes(&mut rnd);
     format!(
         "{}-{}",
-        Utc::now().format("%Y%m%d-%H%M%S"),
+        format_utc_compact_now(),
         hex::encode(rnd)
     )
 }
