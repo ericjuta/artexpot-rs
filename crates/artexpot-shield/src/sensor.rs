@@ -25,18 +25,18 @@ impl SensorAssets {
     pub fn build(cfg: &ShieldConfig) -> Self {
         let js_body = format!(
             concat!(
-                "/* artexpot-shield watch sensor v1 (passive, non-blocking) */\n",
+                "/* artexpot-shield watch sensor v1 (passive, privacy-preserving, non-blocking) */\n",
                 "(function(){{\n",
                 "  try {{\n",
-                "    var payload = {{\n",
-                "      v: 1,\n",
-                "      ts: Math.floor(Date.now() / 1000),\n",
-                "      wd: !!(navigator && navigator.webdriver),\n",
-                "      tz: (Intl && Intl.DateTimeFormat) ? Intl.DateTimeFormat().resolvedOptions().timeZone : \"\",\n",
-                "      sw: (window && window.screen) ? window.screen.width : 0\n",
-                "    }};\n",
-                "    if (navigator && navigator.sendBeacon) {{\n",
-                "      navigator.sendBeacon(\"{beacon}\", JSON.stringify(payload));\n",
+                "    if (navigator && navigator.webdriver === true) {{\n",
+                "      fetch(\"{beacon}\", {{\n",
+                "        method: \"POST\",\n",
+                "        credentials: \"omit\",\n",
+                "        referrerPolicy: \"no-referrer\",\n",
+                "        keepalive: true,\n",
+                "        headers: {{ \"content-type\": \"application/json\" }},\n",
+                "        body: JSON.stringify({{ v: 1, wd: true }})\n",
+                "      }});\n",
                 "    }}\n",
                 "  }} catch (_) {{}}\n",
                 "}})();\n",
@@ -82,7 +82,7 @@ impl SensorAssets {
             None => self.sensor_path.clone(),
         };
         format!(
-            "<script async src=\"{src}\" integrity=\"{}\" crossorigin=\"anonymous\"></script>",
+            "<script async src=\"{src}\" integrity=\"{}\" crossorigin=\"anonymous\" referrerpolicy=\"no-referrer\"></script>",
             self.js_sri
         )
     }
@@ -104,11 +104,19 @@ mod tests {
         assert!(assets.js_sri.starts_with("sha384-"));
         assert_eq!(assets.js_sri, compute_sri_sha384(assets.js_body.as_bytes()));
         assert!(assets.js_body.contains("sourceMappingURL=/__shield/watch.js.map"));
+        assert!(assets.js_body.contains("navigator.webdriver === true"));
+        assert!(assets.js_body.contains("credentials: \"omit\""));
+        assert!(assets.js_body.contains("referrerPolicy: \"no-referrer\""));
+        assert!(assets.js_body.contains("keepalive: true"));
+        assert!(!assets.js_body.contains("sendBeacon"));
+        assert!(!assets.js_body.contains("resolvedOptions"));
+        assert!(!assets.js_body.contains("screen"));
         assert!(assets.map_body.contains("/__shield/j/internal/config-manifest.json"));
 
         let tag = assets.script_tag(Some("https://example.com"));
         assert!(tag.contains("async"));
         assert!(tag.contains(&assets.js_sri));
         assert!(tag.contains("crossorigin=\"anonymous\""));
+        assert!(tag.contains("referrerpolicy=\"no-referrer\""));
     }
 }

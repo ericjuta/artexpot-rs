@@ -266,6 +266,11 @@ fn validate_route_path(path: &str, field: &str) -> Result<(), ConfigError> {
             "{field} entry must start with '/': {path}"
         )));
     }
+    if path == "/internal" || path.starts_with("/internal/") {
+        return Err(ConfigError::Validation(format!(
+            "{field} entry must not shadow reserved /internal routes: {path}"
+        )));
+    }
     if path.contains("..")
         || path.contains('%')
         || path.contains('?')
@@ -441,5 +446,38 @@ mod tests {
         let gen2 = mgr.reload_from_bytes(&good).unwrap();
         assert_eq!(gen2, 2);
         assert_eq!(mgr.current().0.block_ttl_secs, 90);
+    }
+
+    #[test]
+    fn rejects_internal_route_shadowing() {
+        for bad in ["/internal", "/internal/shield/check", "/internal/"] {
+            let mut cfg = ShieldConfig::default();
+            cfg.probe_paths.push(bad.to_string());
+            assert!(cfg.validate().is_err(), "probe_paths accepted {bad}");
+
+            let cfg = ShieldConfig {
+                journey_prefix: format!("{}/", bad.trim_end_matches('/')),
+                ..ShieldConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "journey_prefix accepted {bad}");
+
+            let cfg = ShieldConfig {
+                sensor_path: bad.to_string(),
+                ..ShieldConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "sensor_path accepted {bad}");
+
+            let cfg = ShieldConfig {
+                sensor_map_path: bad.to_string(),
+                ..ShieldConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "sensor_map_path accepted {bad}");
+
+            let cfg = ShieldConfig {
+                beacon_path: bad.to_string(),
+                ..ShieldConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "beacon_path accepted {bad}");
+        }
     }
 }

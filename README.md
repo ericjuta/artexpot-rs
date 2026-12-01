@@ -123,7 +123,7 @@ cargo run -p artexpot-ctl -- --state-dir /tmp/artexpot-lab timeline --limit 20
 
 ## Local Container Stack (Docker Compose)
 
-Run `artexpot-server`, `artexpot-s3`, and `artexpot-listener` together as a hardened, loopback-bound local defensive stack:
+Run `artexpot-server`, `artexpot-s3`, `artexpot-shield`, and `artexpot-listener` together as a hardened, loopback-bound local defensive stack:
 
 ```sh
 # Optional: customize ports or pre-register a lab canary

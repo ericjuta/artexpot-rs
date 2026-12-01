@@ -636,13 +636,29 @@ impl BlockCoordinator {
         }
     }
 
+    /// Synchronize emergency pause flag from disk (`policy.json`) so live
+    /// daemons immediately honor `artexpot-ctl shield mode off` without restart.
+    pub fn set_paused_from_disk(&self, paused: bool) {
+        let mut guard = self.coord.lock().expect("coord lock poisoned");
+        guard.paused = paused;
+    }
+
     /// Recover from a WAF outage and reconcile all durably journaled deletes
-    /// in a single batched API write (`WafBlockBoundedTTL`).
+    /// in a single batched API write (`WafBlockBoundedTTL`, `BoundedWafApiWrites`).
     pub async fn recover_and_reconcile(&self) -> Result<usize, SinkError> {
-        let to_delete: Vec<String> = {
+        let (to_delete, has_budget) = {
             let guard = self.coord.lock().expect("coord lock poisoned");
-            guard.pending_deletes.iter().cloned().collect()
+            (
+                guard.pending_deletes.iter().cloned().collect::<Vec<_>>(),
+                guard.api_writes < guard.max_api_writes,
+            )
         };
+
+        if !to_delete.is_empty() && !has_budget {
+            // Respect BoundedWafApiWrites: keep pending_deletes queued until the
+            // next reconcile_tick resets the write window.
+            return Ok(0);
+        }
 
         if !to_delete.is_empty()
             && let Some(ref remote) = self.remote
@@ -932,5 +948,38 @@ mod tests {
         assert_eq!(received.lock().unwrap()[1]["action"], "delete");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn recover_and_reconcile_respects_max_api_writes_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
+        // Strict write budget of 1 write per window
+        let coord = BlockCoordinator::new(
+            dir.path(),
+            Arc::clone(&local),
+            Some(Arc::new(NoopSink)),
+            1,
+        );
+
+        // Consume the single write slot with a block upsert (api_writes = 1 == max_api_writes)
+        coord.block_source("203.0.113.44", 60).await.unwrap();
+        // Simulate WAF outage + pause while budget is exhausted -> queues pending delete
+        coord.mark_waf_outage();
+        coord.pause_shield().await.unwrap();
+        assert_eq!(coord.pending_deletes(), vec!["203.0.113.44".to_string()]);
+
+        // Recovery MUST NOT exceed max_api_writes; pending_deletes stays queued
+        let deferred = coord.recover_and_reconcile().await.unwrap();
+        assert_eq!(deferred, 0);
+        assert_eq!(coord.pending_deletes(), vec!["203.0.113.44".to_string()]);
+        assert!(!coord.waf_healthy());
+
+        // Next reconcile_tick resets api_writes window; recovery now reconciles cleanly
+        coord.reconcile_tick(now_secs() + 120).await.unwrap();
+        let reconciled = coord.recover_and_reconcile().await.unwrap();
+        assert_eq!(reconciled, 1);
+        assert!(coord.pending_deletes().is_empty());
+        assert!(coord.waf_healthy());
     }
 }

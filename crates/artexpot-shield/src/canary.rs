@@ -13,9 +13,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const KEY_PREFIX: &str = concat!("AK", "IA");
 const TAG_DOMAIN: &[u8] = b"artexpot-shield:s3-tag:v1|";
@@ -36,7 +38,8 @@ pub fn write_canary_key_file(path: &Path, key: &[u8; CANARY_KEY_BYTES]) -> io::R
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("key.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("key.tmp.{}.{seq}", std::process::id()));
     let mut f = OpenOptions::new()
         .create(true)
         .write(true)

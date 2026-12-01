@@ -373,6 +373,7 @@ impl DecoySessionStore {
         }
 
         disk.mode = new_mode;
+        disk.paused = false;
         disk.policy_gen = disk.policy_gen.saturating_add(1);
         disk.updated_at = Utc::now().to_rfc3339();
         write_json_atomic(&path, &disk, 0o644)?;
@@ -397,6 +398,32 @@ impl DecoySessionStore {
             );
         }
 
+        Ok(disk)
+    }
+
+    /// Persist emergency pause (`mode = Observe`, `paused = true`) atomically
+    /// under exclusive POSIX flock (`artexpot-ctl shield mode off`).
+    pub fn set_mode_off(&self) -> Result<PolicyState, StoreError> {
+        let _lock = FlockGuard::acquire(&self.state_dir)?;
+        let path = self.policy_path();
+        let mut disk = if path.exists() {
+            serde_json::from_slice::<PolicyState>(&fs::read(&path)?)?
+        } else {
+            PolicyState::default()
+        };
+        disk.mode = ShieldMode::Observe;
+        disk.paused = true;
+        disk.policy_gen = disk.policy_gen.saturating_add(1);
+        disk.updated_at = Utc::now().to_rfc3339();
+        write_json_atomic(&path, &disk, 0o644)?;
+
+        let mut inner = self.inner.lock().expect("store lock poisoned");
+        inner.mode = disk.mode;
+        inner.paused = disk.paused;
+        inner.policy_gen = disk.policy_gen;
+        for b in inner.budgets.values_mut() {
+            b.throttled = false;
+        }
         Ok(disk)
     }
 

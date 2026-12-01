@@ -7,8 +7,10 @@
  * 2. Decoy/check subrequests to SHIELD_ORIGIN NEVER forward Cookie,
  *    Authorization, Proxy-Authorization, X-API-Key, or request bodies (except
  *    small JSON telemetry on the exact beacon path).
- * 3. Short timeout (default 250ms) and ANY network/5xx error ALWAYS FAIL OPEN
- *    to origin so legitimate users are never locked out.
+ * 3. Short timeout (default 250ms): real/origin routes (including precheckBlock)
+ *    ALWAYS FAIL OPEN to origin, while decoy/sensor/beacon routes degrade to a
+ *    plain 404 Not Found (`X-Robots-Tag: noindex, nofollow`) so DoSing Shield
+ *    can NEVER force `/.env` through to origin.
  * 4. Keep `workers_dev = false` in wrangler.toml (never expose a public
  *    unrouted *.workers.dev endpoint).
  */
@@ -118,13 +120,13 @@ export function loadConfig(env) {
 }
 
 export function isVerifiedBot(request) {
-  // Prefer Cloudflare's cryptographically verified bot metadata, never raw User-Agent.
+  // Trust ONLY Cloudflare runtime verified-bot metadata, never untrusted client headers or User-Agent.
   if (request.cf && typeof request.cf === "object") {
     if (request.cf.verifiedBotCategory || request.cf.botManagement?.verifiedBot === true) {
       return true;
     }
   }
-  return request.headers.get("x-shield-verified-bot") === "1";
+  return false;
 }
 
 export function classifyEdgeRoute(request, cfg) {
@@ -206,6 +208,17 @@ async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
   }
 }
 
+function degradeDecoyNotFound() {
+  return new Response("Not Found\n", {
+    status: 404,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "x-robots-tag": "noindex, nofollow",
+      "x-shield-decision": "degrade-404",
+    },
+  });
+}
+
 export async function handleRequest(request, env = {}, fetchImpl = globalThis.fetch) {
   const shieldOrigin = env.SHIELD_ORIGIN ? String(env.SHIELD_ORIGIN).replace(/\/+$/, "") : "";
   if (!shieldOrigin) {
@@ -257,8 +270,8 @@ export async function handleRequest(request, env = {}, fetchImpl = globalThis.fe
   try {
     const shieldResp = await fetchWithTimeout(fetchImpl, targetUrl, init, cfg.timeoutMs);
     if (shieldResp.status >= 500) {
-      // Fail open on Shield 5xx
-      return fetchImpl(request);
+      // Degrade decoy/sensor/beacon 5xx to plain 404 (never forward /.env to origin)
+      return degradeDecoyNotFound();
     }
     // If Shield decides pass-real (e.g. unexpected route mismatch), fall through to origin
     if (shieldResp.headers.get("x-shield-decision") === "pass-real") {
@@ -266,8 +279,8 @@ export async function handleRequest(request, env = {}, fetchImpl = globalThis.fe
     }
     return shieldResp;
   } catch {
-    // Fail open on timeout or network failure
-    return fetchImpl(request);
+    // Degrade decoy/sensor/beacon timeout or network failure to plain 404
+    return degradeDecoyNotFound();
   }
 }
 

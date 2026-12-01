@@ -64,6 +64,7 @@ struct Cli {
 enum ModeArg {
     Observe,
     Enforce,
+    Off,
 }
 
 #[derive(Subcommand, Debug)]
@@ -77,7 +78,7 @@ enum ShieldCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Switch Shield mode between observe (safe default) and enforce
+    /// Switch Shield mode between observe (safe default), enforce, or off (emergency pause)
     Mode {
         #[arg(value_enum)]
         mode: ModeArg,
@@ -333,20 +334,29 @@ fn handle_shield_command(
         ShieldCommand::Mode { mode } => {
             let cfg = load_shield_config(state_dir)?;
             let store = DecoySessionStore::load(state_dir, cfg.max_sessions, cfg.rpm_budget)?;
-            let target = match mode {
-                ModeArg::Observe => ShieldMode::Observe,
-                ModeArg::Enforce => ShieldMode::Enforce,
+            let (policy, cleared_blocks) = match mode {
+                ModeArg::Off => {
+                    let policy = store.set_mode_off()?;
+                    let local = LocalBlockSink::load(state_dir, 0)?;
+                    let cleared = local.clear_all_local()?.len();
+                    (policy, cleared)
+                }
+                ModeArg::Observe => {
+                    let policy = store.set_mode(ShieldMode::Observe)?;
+                    let local = LocalBlockSink::load(state_dir, 0)?;
+                    let cleared = local.clear_all_local()?.len();
+                    (policy, cleared)
+                }
+                ModeArg::Enforce => {
+                    let policy = store.set_mode(ShieldMode::Enforce)?;
+                    (policy, 0)
+                }
             };
-            let policy = store.set_mode(target)?;
-            let mut cleared_blocks = 0usize;
-            if target == ShieldMode::Observe {
-                let local = LocalBlockSink::load(state_dir, 0)?;
-                cleared_blocks = local.clear_all_local()?.len();
-            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "mode": policy.mode.as_str(),
+                    "paused": policy.paused,
                     "policy_gen": policy.policy_gen,
                     "cleared_local_blocks": cleared_blocks,
                 }))?
@@ -363,6 +373,7 @@ fn handle_shield_command(
                 serde_json::to_string_pretty(&json!({
                     "state_dir": state_dir.display().to_string(),
                     "mode": policy.mode.as_str(),
+                    "paused": policy.paused,
                     "policy_gen": policy.policy_gen,
                     "probe_mode": cfg.probe_mode,
                     "journey_prefix": cfg.journey_prefix,

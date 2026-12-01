@@ -197,6 +197,36 @@ jobs:
           print("Live containerized Shield CLI unblock verified.")
           PY
 
+          # 10. Emergency pause (shield mode off) syncs paused=true live without restart, then resume to observe
+          docker compose --profile operator run --rm artexpot-ctl shield mode off
+
+          python3 - <<'PY'
+          import http.client, json
+          cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
+          cs.request("GET", "/internal/shield/status")
+          r_st = cs.getresponse()
+          st = json.loads(r_st.read().decode("utf-8"))
+          assert r_st.status == 200 and st["paused"] is True, f"expected paused=true, got {st}"
+
+          cs.request("GET", "/.env", headers={"X-Forwarded-For": "203.0.113.88"})
+          r_off = cs.getresponse()
+          r_off.read()
+          assert r_off.status == 404, f"expected 404 while mode=off, got {r_off.status}"
+          print("Live containerized Shield mode=off verified.")
+          PY
+
+          docker compose --profile operator run --rm artexpot-ctl shield mode observe
+
+          python3 - <<'PY'
+          import http.client, json
+          cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
+          cs.request("GET", "/internal/shield/status")
+          r_st = cs.getresponse()
+          st = json.loads(r_st.read().decode("utf-8"))
+          assert r_st.status == 200 and st["paused"] is False and st["mode"] == "observe", f"expected observe paused=false, got {st}"
+          print("Live containerized Shield resume to observe verified.")
+          PY
+
           docker compose --profile operator run --rm artexpot-ctl list
           docker compose --profile operator run --rm artexpot-ctl selftest
           docker compose --profile operator run --rm artexpot-ctl shield status

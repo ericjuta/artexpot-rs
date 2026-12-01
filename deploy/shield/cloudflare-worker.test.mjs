@@ -7,21 +7,36 @@ import {
   handleRequest,
 } from "./cloudflare-worker.mjs";
 
-test("real routes, well-known, robots.txt, writes, and verified bots bypass Shield", () => {
+test("real routes, well-known, robots.txt, writes, and Cloudflare verified bots bypass Shield", () => {
+  const cfCategoryBot = new Request("https://site.example/.env");
+  cfCategoryBot.cf = { verifiedBotCategory: "Search Engine Crawler" };
+
+  const cfBotMgmt = new Request("https://site.example/.env");
+  cfBotMgmt.cf = { botManagement: { verifiedBot: true } };
+
   const originCases = [
     new Request("https://site.example/pricing"),
     new Request("https://site.example/.well-known/acme-challenge/token-123"),
     new Request("https://site.example/robots.txt"),
     new Request("https://site.example/.env", { method: "POST" }),
-    new Request("https://site.example/.env", {
-      headers: { "x-shield-verified-bot": "1" },
-    }),
+    cfCategoryBot,
+    cfBotMgmt,
     new Request("https://site.example/..%2f.env"),
   ];
   for (const req of originCases) {
     const d = classifyEdgeRoute(req, DEFAULT_CONFIG);
     assert.equal(d.kind, "origin", `expected origin for ${req.method} ${req.url}`);
   }
+  assert.equal(classifyEdgeRoute(cfCategoryBot, DEFAULT_CONFIG).reason, "verified_bot");
+  assert.equal(classifyEdgeRoute(cfBotMgmt, DEFAULT_CONFIG).reason, "verified_bot");
+
+  // Client-spoofed x-shield-verified-bot header without Cloudflare runtime cf metadata MUST NOT bypass Shield
+  const spoofedReq = new Request("https://site.example/.env", {
+    headers: { "x-shield-verified-bot": "1" },
+  });
+  const spoofedDecision = classifyEdgeRoute(spoofedReq, DEFAULT_CONFIG);
+  assert.equal(spoofedDecision.kind, "shield_decoy");
+  assert.equal(spoofedDecision.canonical, "/.env");
 });
 
 test("canonicalizePath rejects traversal and null bytes", () => {
@@ -83,7 +98,8 @@ test("decoy probe strips sensitive headers and body before forwarding to Shield"
   assert.equal(seen[0].url, "https://shield.internal/.env");
 });
 
-test("fails open to origin on Shield timeout or 5xx outage", async () => {
+test("decoy timeout or 5xx degrades to plain 404 without calling origin", async () => {
+  let originCalls = 0;
   const timeoutFetch = async (input, init = {}) => {
     const url = typeof input === "string" ? input : input.url;
     if (url.startsWith("https://shield.internal")) {
@@ -91,7 +107,8 @@ test("fails open to origin on Shield timeout or 5xx outage", async () => {
         init.signal?.addEventListener("abort", () => reject(new Error("aborted")));
       });
     }
-    return new Response("origin-fail-open", { status: 200 });
+    originCalls += 1;
+    return new Response("origin-must-not-be-called", { status: 200 });
   };
 
   const req1 = new Request("https://site.example/.env", { method: "GET" });
@@ -100,15 +117,19 @@ test("fails open to origin on Shield timeout or 5xx outage", async () => {
     { SHIELD_ORIGIN: "https://shield.internal", SHIELD_TIMEOUT_MS: "50" },
     timeoutFetch
   );
-  assert.equal(resp1.status, 200);
-  assert.equal(await resp1.text(), "origin-fail-open");
+  assert.equal(resp1.status, 404);
+  assert.equal(resp1.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.equal(resp1.headers.get("x-robots-tag"), "noindex, nofollow");
+  assert.equal(resp1.headers.get("x-shield-decision"), "degrade-404");
+  assert.equal(originCalls, 0);
 
   const fiveXxFetch = async (input) => {
     const url = typeof input === "string" ? input : input.url;
     if (url.startsWith("https://shield.internal")) {
       return new Response("bad gateway", { status: 502 });
     }
-    return new Response("origin-after-502", { status: 200 });
+    originCalls += 1;
+    return new Response("origin-must-not-be-called", { status: 200 });
   };
 
   const req2 = new Request("https://site.example/.git/config", { method: "GET" });
@@ -117,11 +138,14 @@ test("fails open to origin on Shield timeout or 5xx outage", async () => {
     { SHIELD_ORIGIN: "https://shield.internal", SHIELD_TIMEOUT_MS: "250" },
     fiveXxFetch
   );
-  assert.equal(resp2.status, 200);
-  assert.equal(await resp2.text(), "origin-after-502");
+  assert.equal(resp2.status, 404);
+  assert.equal(resp2.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.equal(resp2.headers.get("x-robots-tag"), "noindex, nofollow");
+  assert.equal(resp2.headers.get("x-shield-decision"), "degrade-404");
+  assert.equal(originCalls, 0);
 });
 
-test("precheck block enforces 403 for confirmed attackers and fails open on error", async () => {
+test("precheck block enforces 403 for confirmed attackers and fails open to origin on timeout or 5xx", async () => {
   const blockFetch = async (input) => {
     const url = typeof input === "string" ? input : input.url;
     if (url === "https://shield.internal/internal/shield/check") {
@@ -146,4 +170,49 @@ test("precheck block enforces 403 for confirmed attackers and fails open on erro
   );
   assert.equal(blocked.status, 403);
   assert.equal(blocked.headers.get("x-request-id"), "shd-blocked-99");
+
+  // Timeout on /internal/shield/check MUST fail open to origin (200)
+  const timeoutPrecheckFetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url === "https://shield.internal/internal/shield/check") {
+      return new Promise((_, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    }
+    return new Response("origin-pricing-ok", { status: 200 });
+  };
+  const failOpenTimeout = await handleRequest(
+    new Request("https://site.example/pricing", {
+      headers: { "cf-connecting-ip": "198.51.100.100" },
+    }),
+    {
+      SHIELD_ORIGIN: "https://shield.internal",
+      SHIELD_PRECHECK_BLOCK: "true",
+      SHIELD_TIMEOUT_MS: "50",
+    },
+    timeoutPrecheckFetch
+  );
+  assert.equal(failOpenTimeout.status, 200);
+  assert.equal(await failOpenTimeout.text(), "origin-pricing-ok");
+
+  // 503 on /internal/shield/check MUST fail open to origin (200)
+  const fiveXxPrecheckFetch = async (input) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url === "https://shield.internal/internal/shield/check") {
+      return new Response("unavailable", { status: 503 });
+    }
+    return new Response("origin-pricing-503-open", { status: 200 });
+  };
+  const failOpen5xx = await handleRequest(
+    new Request("https://site.example/pricing", {
+      headers: { "cf-connecting-ip": "198.51.100.101" },
+    }),
+    {
+      SHIELD_ORIGIN: "https://shield.internal",
+      SHIELD_PRECHECK_BLOCK: "true",
+    },
+    fiveXxPrecheckFetch
+  );
+  assert.equal(failOpen5xx.status, 200);
+  assert.equal(await failOpen5xx.text(), "origin-pricing-503-open");
 });

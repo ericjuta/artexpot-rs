@@ -82,6 +82,7 @@ impl ShieldEngine {
     pub fn sync_from_disk(&self) {
         if let Ok(pol) = self.store.sync_policy_from_disk() {
             self.config.set_mode(pol.mode);
+            self.blocks.set_paused_from_disk(pol.paused);
             if pol.paused {
                 let _ = self.blocks.local().clear_all_local();
             } else {
