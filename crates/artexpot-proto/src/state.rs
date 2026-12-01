@@ -12,7 +12,6 @@ use crate::crypto::{generate_dh_keypair, modp2048_generator, modp2048_prime, to_
 use crate::gate::{GATE_PATTERN, is_valid_canary, is_valid_id, is_valid_sid};
 use crate::trace::TraceRecorder;
 use num_bigint::BigUint;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -489,7 +488,7 @@ impl StateStore {
         let prev_gen = file_gen.max(self.read_generation(canary));
         let next_gen = prev_gen + 1;
         let mut kc = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut kc);
+        rand::fill(&mut kc);
         let now = now_epoch_f64();
         let reg = Registration {
             canary: canary.to_string(),

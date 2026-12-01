@@ -7,7 +7,6 @@
 //! without querying `artexpot-shield` on the hot path.
 
 use hmac::{Hmac, KeyInit, Mac};
-use rand::RngCore;
 use sha2::Sha256;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -31,7 +30,7 @@ pub const CANARY_KEY_BYTES: usize = 32;
 /// Generate a fresh random 32-byte dedicated S3 canary HMAC key.
 pub fn generate_canary_key() -> [u8; CANARY_KEY_BYTES] {
     let mut key = [0u8; CANARY_KEY_BYTES];
-    rand::thread_rng().fill_bytes(&mut key);
+    rand::fill(&mut key);
     key
 }
 

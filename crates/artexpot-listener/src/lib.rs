@@ -16,7 +16,6 @@ use artexpot_proto::state::{
 };
 use artexpot_proto::trace::TraceRecorder;
 use ipnet::IpNet;
-use rand::RngCore;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{Value, json};
@@ -558,7 +557,7 @@ fn origin_name(b: u8) -> &'static str {
 
 fn new_session_id() -> String {
     let mut rnd = [0u8; 2];
-    rand::thread_rng().fill_bytes(&mut rnd);
+    rand::fill(&mut rnd);
     format!(
         "{}-{}",
         format_utc_compact_now(),

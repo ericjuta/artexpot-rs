@@ -14,7 +14,6 @@ use crate::store::{BudgetDecision, DecoySessionStore, ShieldEvent, SourceTrapSta
 use artexpot_proto::state::format_utc_rfc3339_now;
 use artexpot_proto::trace::TraceRecorder;
 use http::{HeaderMap, Method, StatusCode};
-use rand::RngCore;
 use serde_json::json;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -840,7 +839,7 @@ impl ShieldEngine {
 
 pub fn next_request_id() -> String {
     let mut b = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut b);
+    rand::fill(&mut b);
     format!("shd-{}", hex::encode(b))
 }
 
