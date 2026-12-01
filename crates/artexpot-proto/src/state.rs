@@ -29,6 +29,93 @@ use thiserror::Error;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Default per-file byte limit before rotating `<file>` -> `<file>.1` (10 MiB).
+pub const DEFAULT_MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Resolve the configured maximum JSONL log size from `ARTEXPOT_MAX_LOG_BYTES`
+/// (falling back to `DEFAULT_MAX_LOG_BYTES` when unset or invalid).
+pub fn configured_max_log_bytes() -> u64 {
+    std::env::var("ARTEXPOT_MAX_LOG_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_LOG_BYTES)
+}
+
+/// Compute the rotated sibling path (`<file>` -> `<file>.1`).
+pub fn rotated_log_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
+/// Append a single JSONL line to `path` under a dedicated sibling `flock`,
+/// atomically rotating `<file>` -> `<file>.1` when the current file size reaches
+/// or exceeds `max_bytes`.
+pub fn append_jsonl_bounded(path: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("log");
+    let lock_path = path.with_file_name(format!(".{fname}.rot.lock"));
+    let _guard = FileLock::acquire(&lock_path)?;
+
+    let limit = max_bytes.max(1);
+    if let Ok(meta) = fs::metadata(path)
+        && meta.len() >= limit
+    {
+        let backup = rotated_log_path(path);
+        fs::rename(path, &backup)?;
+    }
+
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{line}")?;
+    Ok(())
+}
+
+/// Append a single JSONL line using the `ARTEXPOT_MAX_LOG_BYTES` limit (default 10 MiB).
+pub fn append_jsonl_default(path: &Path, line: &str) -> io::Result<()> {
+    append_jsonl_bounded(path, line, configured_max_log_bytes())
+}
+
+/// Read a secret from a regular, non-symlink file with owner-only permissions
+/// (`mode & 0o077 == 0`, e.g. `0600` or `0400`). Trims surrounding whitespace
+/// and rejects empty secrets.
+pub fn read_secret_file(path: &Path) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "secret file {} must be a regular non-symlink file",
+                path.display()
+            ),
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "secret file {} has insecure permissions {:04o}; expected owner-only (0600)",
+                path.display(),
+                mode
+            ),
+        ));
+    }
+    let raw = fs::read_to_string(path)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("secret file {} is empty", path.display()),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 #[derive(Debug, Error)]
 pub enum StateError {
     #[error("I/O error: {0}")]
@@ -487,19 +574,9 @@ impl StateStore {
             }
         }
         let line = serde_json::to_string(&Value::Object(obj))?;
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.v2_dir.join("timeline.jsonl"))?;
-            writeln!(f, "{line}")?;
-        }
+        append_jsonl_default(&self.v2_dir.join("timeline.jsonl"), &line)?;
         if alert {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.v2_dir.join("alerts.jsonl"))?;
-            writeln!(f, "{line}")?;
+            append_jsonl_default(&self.v2_dir.join("alerts.jsonl"), &line)?;
         }
         Ok(())
     }
@@ -525,5 +602,62 @@ impl StateStore {
             rows.drain(..rows.len() - max_lines);
         }
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+
+    #[test]
+    fn bounded_jsonl_rotates_atomically_at_max_bytes() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("events.jsonl");
+        let backup = rotated_log_path(&log_path);
+
+        let line1 = r#"{"seq":1,"payload":"aaaaaaaaaaaaaaaaaaaa"}"#;
+        let line2 = r#"{"seq":2,"payload":"bbbbbbbbbbbbbbbbbbbb"}"#;
+        let line3 = r#"{"seq":3,"payload":"cccccccccccccccccccc"}"#;
+
+        append_jsonl_bounded(&log_path, line1, 60).unwrap();
+        assert!(!backup.exists());
+
+        // File is now ~44 bytes (< 60), so line2 appends to the active file (bringing it to ~88 bytes).
+        append_jsonl_bounded(&log_path, line2, 60).unwrap();
+        assert!(!backup.exists());
+
+        // File is now >= 60 bytes, so line3 atomically rotates active -> .1 before writing line3.
+        append_jsonl_bounded(&log_path, line3, 60).unwrap();
+        assert!(backup.exists());
+
+        let active = fs::read_to_string(&log_path).unwrap();
+        let rotated = fs::read_to_string(&backup).unwrap();
+        assert_eq!(active.trim(), line3);
+        assert!(rotated.contains(line1));
+        assert!(rotated.contains(line2));
+    }
+
+    #[test]
+    fn read_secret_file_enforces_mode_and_rejects_symlinks() {
+        let dir = tempdir().unwrap();
+        let secret = dir.path().join("secret.key");
+        fs::write(&secret, "super-secret-value\n").unwrap();
+
+        // 0644 must be rejected
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_secret_file(&secret).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 0600 must succeed and trim trailing newline
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_secret_file(&secret).unwrap(), "super-secret-value");
+
+        // Symlink must be rejected even if target is 0600
+        let link = dir.path().join("secret.link");
+        symlink(&secret, &link).unwrap();
+        let err = read_secret_file(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }
