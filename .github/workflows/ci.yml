@@ -17,9 +17,9 @@ jobs:
     name: Formal Verification (TLA+ / everystate)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
 
@@ -36,9 +36,9 @@ jobs:
     name: Rust Clippy, Tests & Live Trace Conformance
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
 
@@ -64,7 +64,7 @@ jobs:
     name: Dependency Security Audit (cargo-audit)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: taiki-e/install-action@cargo-audit
 
@@ -80,7 +80,7 @@ jobs:
       ARTEXPOT_INIT_CANARY: "selftest-ci-1"
       ARTEXPOT_SHIELD_INTERNAL_TOKEN: "ci-internal-token-v020"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Validate compose.yaml
         run: docker compose --profile operator config -q
