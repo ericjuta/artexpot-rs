@@ -1,10 +1,11 @@
 //! `artexpot-shield` daemon binary: self-hostable, observe-by-default defensive
 //! web deception engine and `ext_authz`-style reverse-proxy check service.
 
+use artexpot_proto::state::read_secret_file;
 use artexpot_shield::canary::load_or_create_canary_key;
 use artexpot_shield::config::{ConfigManager, ShieldConfig, SinkKind};
 use artexpot_shield::engine::ShieldEngine;
-use artexpot_shield::http::router;
+use artexpot_shield::http::{edge_router, internal_router, router};
 use artexpot_shield::sink::{
     BlockCoordinator, LocalBlockSink, NoopSink, WafBlockSink, WebhookBlockSink,
 };
@@ -24,6 +25,16 @@ struct Args {
     #[arg(long, env = "ARTEXPOT_SHIELD_LISTEN", default_value = "127.0.0.1:18070")]
     listen: SocketAddr,
 
+    /// Optional dedicated internal/admin listener for `/internal/shield/status`,
+    /// `/internal/shield/s3-canary-hit`, and `/metrics` (e.g. `127.0.0.1:18071`).
+    /// When set, `--listen` exposes only `/internal/shield/check` and decoy/sensor/beacon routes.
+    #[arg(long, env = "ARTEXPOT_SHIELD_INTERNAL_LISTEN")]
+    internal_listen: Option<SocketAddr>,
+
+    /// Optional path to a `0o600` file containing the internal admin bearer token.
+    #[arg(long, env = "ARTEXPOT_SHIELD_INTERNAL_TOKEN_FILE")]
+    internal_token_file: Option<PathBuf>,
+
     #[arg(
         long,
         env = "ARTEXPOT_SHIELD_STATE",
@@ -42,6 +53,20 @@ struct Args {
     canary_key_file: PathBuf,
 }
 
+fn load_internal_token(
+    token_file: Option<&PathBuf>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    if let Some(path) = token_file {
+        return Ok(Some(read_secret_file(path)?));
+    }
+    if let Ok(tok) = std::env::var("ARTEXPOT_SHIELD_INTERNAL_TOKEN")
+        && !tok.trim().is_empty()
+    {
+        return Ok(Some(tok.trim().to_string()));
+    }
+    Ok(None)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
@@ -56,6 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ShieldConfig::default()
     };
 
+    let internal_token = load_internal_token(args.internal_token_file.as_ref())?;
     let canary_key = load_or_create_canary_key(&args.canary_key_file)?;
     let store = Arc::new(DecoySessionStore::load(
         &args.state_dir,
@@ -65,6 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let persisted_pol = store.policy_state();
 
     let mut effective_cfg = initial_cfg.clone();
+    effective_cfg.apply_env_overrides()?;
     effective_cfg.mode = persisted_pol.mode;
     let config_mgr = Arc::new(ConfigManager::new(effective_cfg.clone())?);
 
@@ -82,9 +109,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_deref()
                 .ok_or("webhook_url required for sink_kind=webhook")?;
             let secret = effective_cfg
-                .webhook_secret
-                .clone()
-                .ok_or("webhook_secret required for sink_kind=webhook")?;
+                .resolve_webhook_secret()?
+                .ok_or("webhook_secret or webhook_secret_file required for sink_kind=webhook")?;
             Some(Arc::new(WebhookBlockSink::new(
                 url,
                 secret,
@@ -114,20 +140,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let engine = Arc::new(ShieldEngine::new(config_mgr, store, coord, canary_key));
-    let app = router(engine);
-
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    println!(
-        "artexpot-shield listening on {} (mode={}, sink={:?})",
-        listener.local_addr()?,
-        persisted_pol.mode.as_str(),
-        effective_cfg.sink_kind
+    let engine = Arc::new(
+        ShieldEngine::new(config_mgr, store, coord, canary_key).with_internal_token(internal_token),
     );
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+
+    if let Some(internal_addr) = args.internal_listen {
+        let edge_listener = tokio::net::TcpListener::bind(args.listen).await?;
+        let internal_listener = tokio::net::TcpListener::bind(internal_addr).await?;
+        println!(
+            "artexpot-shield listening on edge={} internal={} (mode={}, sink={:?}, require_edge_auth={})",
+            edge_listener.local_addr()?,
+            internal_listener.local_addr()?,
+            persisted_pol.mode.as_str(),
+            effective_cfg.sink_kind,
+            effective_cfg.require_edge_auth
+        );
+        let edge_app = edge_router(Arc::clone(&engine));
+        let internal_app = internal_router(engine);
+        tokio::try_join!(
+            axum::serve(
+                edge_listener,
+                edge_app.into_make_service_with_connect_info::<SocketAddr>(),
+            ),
+            axum::serve(
+                internal_listener,
+                internal_app.into_make_service_with_connect_info::<SocketAddr>(),
+            ),
+        )?;
+    } else {
+        let app = router(engine);
+        let listener = tokio::net::TcpListener::bind(args.listen).await?;
+        println!(
+            "artexpot-shield listening on {} (mode={}, sink={:?}, require_edge_auth={})",
+            listener.local_addr()?,
+            persisted_pol.mode.as_str(),
+            effective_cfg.sink_kind,
+            effective_cfg.require_edge_auth
+        );
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
+    }
     Ok(())
 }

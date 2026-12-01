@@ -13,6 +13,7 @@ clap.workspace = true
 hex.workspace = true
 hmac.workspace = true
 http.workspace = true
+ipnet.workspace = true
 libc.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
@@ -25,3 +26,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tower.workspace = true
