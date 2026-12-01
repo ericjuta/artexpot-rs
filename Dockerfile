@@ -14,6 +14,10 @@ RUN cargo build --release --locked --workspace
 
 FROM debian:bookworm-slim AS runtime-base
 
+LABEL org.opencontainers.image.title="artexpot-rs" \
+      org.opencontainers.image.description="Formally verified, defensive-only Rust honeypot and web deception stack" \
+      org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0"
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

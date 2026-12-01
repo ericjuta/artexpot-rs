@@ -176,6 +176,37 @@ Security defaults in [`compose.yaml`](compose.yaml) and [`Dockerfile`](Dockerfil
 - Compartmented named volumes (`artexpot-state`, `artexpot-shield-state`, `artexpot-shield-canary`, `artexpot-s3-logs`, `artexpot-listener-conf`, `artexpot-listener-logs`) so `artexpot-shield`, `artexpot-s3`, and `artexpot-listener` never mount server private keys, and `artexpot-s3` only reads `/run/artexpot-canary/s3_canary.key` read-only.
 - Silent `/proc/net/tcp` listening-socket healthchecks so container probes never pollute `callbacks.jsonl`, `s3_access.jsonl`, `sessions.jsonl`, or `shield_events.jsonl`.
 
+## Release Artifacts & Supply-Chain Verification
+
+Tagged releases (`v*`) publish via [`.github/workflows/release.yml`](.github/workflows/release.yml):
+
+- **Prebuilt binary tarballs** for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, accompanied by `SHA256SUMS` (and `SHA256SUMS.sigstore.json` on public releases).
+- **Multi-arch GHCR container images** (`linux/amd64` and `linux/arm64`) for all five services (`artexpot-ctl`, `artexpot-listener`, `artexpot-server`, `artexpot-s3`, `artexpot-shield`), assembled natively without QEMU via `docker buildx imagetools create` with BuildKit **SLSA `mode=max` provenance** and **SPDX SBOM** attestations attached to each platform manifest.
+- **Public signed provenance:** When the repository is public (or `enable_public_signing=true` on GitHub Enterprise Cloud), releases automatically publish GitHub Artifact Attestations (`actions/attest@v4`) for all release tarballs, `SHA256SUMS`, and multi-arch GHCR image indexes, plus keyless Sigstore Cosign signatures (`SHA256SUMS.sigstore.json` and OCI image signatures). Both are automatically skipped on non-Enterprise private repositories to prevent accidental repository-name disclosure to the public Rekor transparency log.
+
+Verify release artifacts and container provenance locally:
+
+```sh
+# 1. Verify release tarball checksums
+sha256sum -c SHA256SUMS
+
+# 2. Inspect multi-arch GHCR manifest, BuildKit SLSA provenance, and SPDX SBOM
+docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.0
+docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.0 --format '{{json .Provenance}}'
+docker buildx imagetools inspect ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.0 --format '{{json .SBOM}}'
+
+# 3. Verify GitHub Artifact Attestations and keyless Cosign signatures (public releases)
+gh attestation verify artexpot-rs-v0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo ericjuta/artexpot-rs
+gh attestation verify oci://ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.0 --repo ericjuta/artexpot-rs
+cosign verify-blob SHA256SUMS \
+  --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/ericjuta/artexpot-rs/\.github/workflows/release\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+cosign verify ghcr.io/ericjuta/artexpot-rs/artexpot-shield:v0.3.0 \
+  --certificate-identity-regexp '^https://github\.com/ericjuta/artexpot-rs/\.github/workflows/release\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
 ## License & Attribution
 
 Licensed under the **PolyForm Noncommercial License 1.0.0** (see [`LICENSE`](LICENSE)), preserving the license of upstream [NebuSec/ArtexPot](https://github.com/NebuSec/ArtexPot).
