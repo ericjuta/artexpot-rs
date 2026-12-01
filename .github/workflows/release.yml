@@ -10,10 +10,18 @@ on:
         description: "Release tag to build and publish (defaults to GITHUB_REF_NAME)"
         required: false
         type: string
+      enable_public_signing:
+        description: "Force public Sigstore Cosign and GitHub Artifact Attestations (automatic on public repos; keep false on non-Enterprise private repos to avoid Rekor disclosure)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
   packages: write
+  id-token: write
+  attestations: write
+  artifact-metadata: write
 
 jobs:
   verify:
@@ -58,6 +66,8 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - os: macos-15
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
@@ -93,7 +103,7 @@ jobs:
           path: artexpot-rs-*.tar.gz
 
   publish-release:
-    name: Publish GitHub Release & SHA256SUMS
+    name: Publish GitHub Release, SHA256SUMS & Provenance
     needs: [build-binaries]
     runs-on: ubuntu-latest
     steps:
@@ -105,7 +115,43 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS and upload release assets
+      - name: Verify tarballs and generate SHA256SUMS
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          cd dist
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            test -f "artexpot-rs-${TAG}-${target}.tar.gz"
+          done
+          LC_ALL=C sha256sum artexpot-rs-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Install Cosign (keyless Sigstore signing)
+        if: ${{ !github.event.repository.private || inputs.enable_public_signing }}
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Sign SHA256SUMS with keyless Cosign
+        if: ${{ !github.event.repository.private || inputs.enable_public_signing }}
+        run: cosign sign-blob dist/SHA256SUMS --bundle dist/SHA256SUMS.sigstore.json --yes
+
+      - name: Generate GitHub Artifact Attestations for release tarballs and SHA256SUMS
+        if: ${{ !github.event.repository.private || inputs.enable_public_signing }}
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/artexpot-rs-*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Log private-repository signing status
+        if: ${{ github.event.repository.private && !inputs.enable_public_signing }}
+        run: |
+          echo "Private repository detected: skipping GitHub Artifact Attestations and public Rekor Cosign signing to avoid non-Enterprise API errors and public transparency-log repo disclosure. Both activate automatically when the repository is public."
+
+      - name: Upload release assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
@@ -113,19 +159,96 @@ jobs:
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           cd dist
-          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do
-            test -f "artexpot-rs-${TAG}-${target}.tar.gz"
-          done
-          sha256sum artexpot-rs-*.tar.gz > SHA256SUMS
-          cat SHA256SUMS
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "$TAG" --generate-notes
           fi
-          gh release upload "$TAG" artexpot-rs-*.tar.gz SHA256SUMS --clobber
+          UPLOAD_FILES=(artexpot-rs-*.tar.gz SHA256SUMS)
+          if [ -f SHA256SUMS.sigstore.json ]; then
+            UPLOAD_FILES+=(SHA256SUMS.sigstore.json)
+          fi
+          gh release upload "$TAG" "${UPLOAD_FILES[@]}" --clobber
 
-  publish-docker:
-    name: Publish GHCR Images (${{ matrix.service }})
+  build-docker-arch:
+    name: Build GHCR Image (${{ matrix.service }} / ${{ matrix.target.platform }})
     needs: [verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - artexpot-ctl
+          - artexpot-listener
+          - artexpot-server
+          - artexpot-s3
+          - artexpot-shield
+        target:
+          - os: ubuntu-latest
+            platform: linux/amd64
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.target.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          REPO_LOWER=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${REPO_LOWER}/${{ matrix.service }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push single-arch image with SLSA provenance and SBOM
+        id: build
+        uses: docker/build-push-action@v6
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          file: Dockerfile
+          target: ${{ matrix.service }}
+          platforms: ${{ matrix.target.platform }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0
+          cache-from: type=gha,scope=${{ matrix.service }}-${{ matrix.target.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}-${{ matrix.target.arch }}
+
+      - name: Export pushed digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
+          mkdir -p /tmp/digests
+          printf '%s\n' "$DIGEST" > "/tmp/digests/${{ matrix.target.arch }}.digest"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.service }}-${{ matrix.target.arch }}
+          path: /tmp/digests/${{ matrix.target.arch }}.digest
+          retention-days: 1
+
+  publish-docker-manifest:
+    name: Publish & Verify Multi-Arch GHCR Manifest (${{ matrix.service }})
+    needs: [build-docker-arch]
     strategy:
       fail-fast: false
       matrix:
@@ -147,7 +270,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute lowercase image tags
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-${{ matrix.service }}-*
+          path: digests
+          merge-multiple: true
+
+      - name: Compute image reference and tags
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -156,20 +285,98 @@ jobs:
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           REPO_LOWER=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
           IMAGE="ghcr.io/${REPO_LOWER}/${{ matrix.service }}"
-          TAGS="${IMAGE}:${TAG}"
+          LATEST_TAG=""
           if echo "$TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            TAGS="${TAGS},${IMAGE}:latest"
+            LATEST_TAG="${IMAGE}:latest"
           fi
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "latest_tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v6
+      - name: Assemble multi-arch OCI index and verify SLSA provenance & SBOM
+        id: manifest
         env:
-          DOCKER_BUILD_RECORD_UPLOAD: "false"
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          LATEST_TAG: ${{ steps.meta.outputs.latest_tag }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST=$(tr -d '[:space:]' < digests/amd64.digest)
+          ARM64_DIGEST=$(tr -d '[:space:]' < digests/arm64.digest)
+          test -n "$AMD64_DIGEST"
+          test -n "$ARM64_DIGEST"
+
+          TAG_ARGS=(-t "${IMAGE}:${TAG}")
+          if [ -n "$LATEST_TAG" ]; then
+            TAG_ARGS+=(-t "$LATEST_TAG")
+          fi
+
+          docker buildx imagetools create \
+            "${TAG_ARGS[@]}" \
+            "${IMAGE}@${AMD64_DIGEST}" \
+            "${IMAGE}@${ARM64_DIGEST}"
+
+          INDEX_DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{.Manifest.Digest}}')
+          echo "Published multi-arch index ${IMAGE}:${TAG} -> ${INDEX_DIGEST}"
+          echo "digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
+
+          docker buildx imagetools inspect "${IMAGE}:${TAG}" --raw > /tmp/raw-index.json
+          docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Provenance}}' > /tmp/provenance.json
+          docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .SBOM}}' > /tmp/sbom.json
+
+          python3 - <<'PY'
+          import json
+
+          with open("/tmp/raw-index.json", "r", encoding="utf-8") as f:
+              idx = json.load(f)
+          with open("/tmp/provenance.json", "r", encoding="utf-8") as f:
+              prov = json.load(f)
+          with open("/tmp/sbom.json", "r", encoding="utf-8") as f:
+              sbom = json.load(f)
+
+          manifests = idx.get("manifests", [])
+          platforms = {
+              f"{m['platform']['os']}/{m['platform']['architecture']}"
+              for m in manifests
+              if m.get("platform") and m["platform"].get("os") != "unknown"
+          }
+          assert {"linux/amd64", "linux/arm64"}.issubset(platforms), f"missing expected platforms: {platforms}"
+
+          attestation_manifests = [
+              m for m in manifests
+              if m.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest"
+          ]
+          assert len(attestation_manifests) >= 2, f"expected >=2 attestation manifests, got {len(attestation_manifests)}"
+
+          for plat in ("linux/amd64", "linux/arm64"):
+              assert plat in prov and prov[plat].get("SLSA"), f"missing SLSA provenance for {plat}: {list(prov.keys())}"
+              assert plat in sbom and sbom[plat].get("SPDX"), f"missing SPDX SBOM for {plat}: {list(sbom.keys())}"
+
+          print(f"Verified multi-arch index: platforms={sorted(platforms)}, attestations={len(attestation_manifests)}, SLSA+SPDX present for both architectures.")
+          PY
+
+      - name: Generate GitHub Artifact Attestation for multi-arch OCI index
+        if: ${{ !github.event.repository.private || inputs.enable_public_signing }}
+        uses: actions/attest@v4
         with:
-          context: .
-          file: Dockerfile
-          target: ${{ matrix.service }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha,scope=${{ matrix.service }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+      - name: Install Cosign (keyless Sigstore signing)
+        if: ${{ !github.event.repository.private || inputs.enable_public_signing }}
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Sign multi-arch OCI index with keyless Cosign
+        if: ${{ !github.event.repository.private || inputs.enable_public_signing }}
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          INDEX_DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${INDEX_DIGEST}"
+
+      - name: Log private-repository signing status
+        if: ${{ github.event.repository.private && !inputs.enable_public_signing }}
+        run: |
+          echo "Private repository detected: BuildKit SLSA mode=max provenance and SPDX SBOM are attached and verified on ${{ steps.meta.outputs.image }}@${{ steps.manifest.outputs.digest }}. GitHub Artifact Attestations and keyless Cosign signing activate automatically when the repository is public."
