@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
-# Multi-stage build for the artexpot-rs defensive honeypot stack.
-# Targets: artexpot-server, artexpot-s3, artexpot-listener, artexpot-ctl
+# Multi-stage build for the artexpot-rs defensive honeypot & shield stack.
+# Targets: artexpot-server, artexpot-s3, artexpot-listener, artexpot-shield, artexpot-ctl
 
 FROM rust:1-bookworm AS builder
 
@@ -19,7 +19,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 artexpot \
     && useradd --uid 10001 --gid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin --no-create-home artexpot \
-    && install -d -o 10001 -g 10001 -m 0750 /state /var/log/artexpot-s3 /var/log/artexpot-listener \
+    && install -d -o 10001 -g 10001 -m 0750 /state /var/log/artexpot-s3 /var/log/artexpot-listener /var/lib/artexpot-shield /run/artexpot-canary \
     && install -d -o 10001 -g 10001 -m 0700 /etc/artexpot-listener \
     && install -d -o 10001 -g 10001 -m 0755 /decoy
 
@@ -39,6 +39,11 @@ FROM runtime-base AS artexpot-listener
 COPY --from=builder /src/target/release/artexpot-listener /usr/local/bin/artexpot-listener
 EXPOSE 62311
 ENTRYPOINT ["/usr/local/bin/artexpot-listener"]
+
+FROM runtime-base AS artexpot-shield
+COPY --from=builder /src/target/release/artexpot-shield /usr/local/bin/artexpot-shield
+EXPOSE 18070
+ENTRYPOINT ["/usr/local/bin/artexpot-shield"]
 
 FROM runtime-base AS artexpot-ctl
 COPY --from=builder /src/target/release/artexpot-ctl /usr/local/bin/artexpot-ctl

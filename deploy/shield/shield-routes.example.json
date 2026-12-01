@@ -1,0 +1,31 @@
+{
+  "mode": "observe",
+  "probe_mode": "exact",
+  "probe_paths": [
+    "/.env",
+    "/.env.local",
+    "/.env.production",
+    "/.git/config",
+    "/.aws/credentials",
+    "/backup.sql",
+    "/wp-config.php",
+    "/phpinfo.php"
+  ],
+  "journey_prefix": "/__shield/j/",
+  "sensor_path": "/__shield/watch.js",
+  "sensor_map_path": "/__shield/watch.js.map",
+  "beacon_path": "/__shield/beacon",
+  "verified_bot_header": "x-shield-verified-bot",
+  "verified_bot_value": "1",
+  "rpm_budget": 120,
+  "max_sessions": 4096,
+  "block_ttl_secs": 60,
+  "tarpit_delay_ms": 0,
+  "site_seed": "artexpot-shield-example-site",
+  "static_corpus_dir": null,
+  "sink_kind": "local",
+  "webhook_url": null,
+  "webhook_secret": null,
+  "webhook_timeout_ms": 500,
+  "webhook_max_writes_per_min": 30
+}

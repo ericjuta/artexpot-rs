@@ -1,8 +1,11 @@
 # Formal Verification Specs (`everystate` / TLA+)
 
-Three TLA+ specifications model the concurrent state machines of upstream [NebuSec/ArtexPot](https://github.com/NebuSec/ArtexPot) (audited at commit `45e6add`) alongside the hardened Rust rewrite in `artexpot-rs`.
+Six TLA+ specifications model the concurrent state machines of `artexpot-rs`:
 
-Every specification supports toggling between the upstream behavior and the `artexpot-rs` fix via configuration constants, so `verify.sh` both **proves the fixed designs exhaustively** and **reproduces all 6 upstream invariant violations** as counterexample traces.
+- **3 ArtexPot core specs** (`SessionServer.tla`, `CanaryHandshake.tla`, `TlsListener.tla`) modeled against upstream [NebuSec/ArtexPot](https://github.com/NebuSec/ArtexPot) (audited at commit `45e6add`) and the hardened Rust rewrite.
+- **3 `artexpot-shield` specs** (`ShieldPolicy.tla`, `ShieldBudgetAndSession.tla`, `WafBlockSink.tla`) formally verifying the observe-by-default web deception engine, bounded session/RPM budgets, durable nonce replay protection, and fail-open WAF block sinks.
+
+Every specification supports toggling between buggy failure modes and the `artexpot-rs` fix via configuration constants, so `verify.sh` runs **19 checks** (6 exhaustive fixed models passing + 13 negative invariant-violation reproductions exiting with code 12).
 
 ## Run
 
@@ -12,7 +15,7 @@ Requires [`everystate`](https://www.npmjs.com/package/everystate) (`0.4.5+`, no 
 sh specs/verify.sh
 ```
 
-To check live Rust execution traces against the verified specs:
+To check live production-emitted Rust execution traces against all 6 verified specs:
 
 ```sh
 cargo test -p artexpot-ctl --test conformance
@@ -49,6 +52,31 @@ cargo test -p artexpot-ctl --test conformance
   - `TlsListenerFixed.cfg` (`PersistSeenHellos = TRUE`, `GuardedTeardown = TRUE`) — **PASS** (57 distinct states, depth 9)
   - `TlsListenerBuggy.cfg` (`PersistSeenHellos = FALSE`) — **FAIL (exit 12)** violating `HelloAcceptedAtMostOnce`: upstream stores `seen_hellos` only in RAM, so a daemon restart within the ±120s timestamp window accepts a captured 57-byte HMAC hello a second time.
   - `TlsListenerBuggyClose.cfg` (`GuardedTeardown = FALSE`) — **FAIL (exit 12)** violating `NoWriteAfterClose`: upstream `on_ctl()` holds a session reference while waiting on `s.lock`, and `serve()` closes `s.log` in `finally:` without marking `closed` under `s.lock`, allowing a late control write against a closed file descriptor.
+
+### 4. `ShieldPolicy.tla` — Observe-by-Default Routing, Trap Confirmation & Pause Semantics
+
+- **Rust implementation:** `crates/artexpot-shield/src/classifier.rs`, `crates/artexpot-shield/src/config.rs`, `crates/artexpot-shield/src/engine.rs`
+- **Configs:**
+  - `ShieldPolicyFixed.cfg` — **PASS** (51 distinct states, depth 8)
+  - `ShieldPolicyBuggyObserve.cfg` — **FAIL (exit 12)** violating `ObserveNeverActs`
+  - `ShieldPolicyBuggyOneShotBlock.cfg` — **FAIL (exit 12)** violating `TrapRequiresDecoyLead`
+  - `ShieldPolicyBuggyBadConfig.cfg` — **FAIL (exit 12)** violating `LastKnownGoodConfig`
+
+### 5. `ShieldBudgetAndSession.tla` — Bounded Session Table, RPM Caps & Durable Nonce Replay
+
+- **Rust implementation:** `crates/artexpot-shield/src/store.rs` (`DecoySessionStore`)
+- **Configs:**
+  - `ShieldBudgetAndSessionFixed.cfg` — **PASS** (12,740 distinct states, depth 17)
+  - `ShieldBudgetBuggyUnbounded.cfg` — **FAIL (exit 12)** violating `BoundedSessionCardinality`
+  - `ShieldBudgetBuggyNonce.cfg` — **FAIL (exit 12)** violating `EdgeNonceAcceptedAtMostOnce`
+
+### 6. `WafBlockSink.tla` — Fail-Open Block Coordinator, Bounded TTL & Durable Delete Reconciliation
+
+- **Rust implementation:** `crates/artexpot-shield/src/sink.rs` (`BlockCoordinator`, `LocalBlockSink`, `WebhookBlockSink`, `NoopSink`)
+- **Configs:**
+  - `WafBlockSinkFixed.cfg` — **PASS** (262 distinct states, depth 10)
+  - `WafBlockSinkBuggyStaleBlock.cfg` — **FAIL (exit 12)** violating `WafBlockBoundedTTL`
+  - `WafBlockSinkBuggyFailClosed.cfg` — **FAIL (exit 12)** violating `FailOpenOnAdapterOrWafFailure`
 
 ## Modeling Assumptions
 

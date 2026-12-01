@@ -57,6 +57,9 @@ jobs:
       - name: Run workspace tests and live everystate conform checks
         run: cargo test --workspace
 
+      - name: Run Cloudflare Worker edge adapter tests
+        run: node --test deploy/shield/cloudflare-worker.test.mjs
+
   docker-stack:
     name: Docker Build & Live Compose Stack Smoke Test
     runs-on: ubuntu-latest
@@ -70,7 +73,7 @@ jobs:
       - name: Validate compose.yaml
         run: docker compose --profile operator config -q
 
-      - name: Build all four Dockerfile targets
+      - name: Build all five Dockerfile targets
         run: docker compose --profile operator build
 
       - name: Start stack and wait for healthy services
@@ -78,7 +81,7 @@ jobs:
           docker compose up -d --wait --wait-timeout 60
           docker compose ps
 
-      - name: Smoke-test live containerized server, S3 decoy, TLS tarpit, and operator CLI
+      - name: Smoke-test live containerized server, S3 decoy, TLS tarpit, Shield, and operator CLI
         run: |
           python3 - <<'PY'
           import http.client, ssl, socket
@@ -123,11 +126,111 @@ jobs:
                   data = tls.recv(1024)
                   assert data == b"", f"expected 0 bytes from tarpit, got {data!r}"
 
-          print("Live containerized stack HTTP/S3/TLS smoke checks passed.")
+          # 4. artexpot-shield starts in Observe mode (GET /.env -> 404)
+          cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
+          cs.request("GET", "/.env", headers={"X-Forwarded-For": "203.0.113.88"})
+          rs = cs.getresponse()
+          rs.read()
+          assert rs.status == 404, f"expected 404 in observe mode, got {rs.status}"
+
+          print("Initial containerized stack HTTP/S3/TLS/Shield-Observe checks passed.")
+          PY
+
+          # 5. Switch live artexpot-shield to Enforce mode without container restart
+          docker compose --profile operator run --rm artexpot-ctl shield mode enforce
+
+          python3 - <<'PY'
+          import http.client
+
+          # 6. Enforce mode serves synthetic /.env with verifiable HMAC S3 canary
+          cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
+          cs.request("GET", "/.env", headers={"X-Forwarded-For": "203.0.113.88"})
+          r_env = cs.getresponse()
+          body_env = r_env.read().decode("utf-8")
+          assert r_env.status == 200, f"expected 200 synthetic decoy, got {r_env.status}"
+          assert "noindex" in (r_env.getheader("X-Robots-Tag") or "")
+          assert r_env.getheader("x-request-id")
+
+          minted_ak = None
+          for line in body_env.splitlines():
+              if line.startswith("AWS_ACCESS_KEY_ID="):
+                  minted_ak = line.split("=", 1)[1].strip()
+          assert minted_ak and len(minted_ak) == 20, f"bad minted key: {minted_ak!r}"
+
+          # 7. Cross-protocol verification: artexpot-s3 statelessly verifies Shield HMAC canary
+          c_s3 = http.client.HTTPConnection("127.0.0.1", 18090, timeout=5)
+          c_s3.request(
+              "GET",
+              "/",
+              headers={
+                  "Authorization": f"AWS4-HMAC-SHA256 Credential={minted_ak}/20261201/us-east-1/s3/aws4_request"
+              },
+          )
+          r_s3 = c_s3.getresponse()
+          b_s3 = r_s3.read()
+          assert r_s3.status == 200 and b"<Name>backups</Name>" in b_s3
+
+          # 8. Follow-through into journeyPrefix triggers bounded 403 block + x-request-id
+          cs.request("GET", "/__shield/j/backup-index", headers={"X-Forwarded-For": "203.0.113.88"})
+          r_j = cs.getresponse()
+          r_j.read()
+          assert r_j.status == 403 and r_j.getheader("x-request-id")
+
+          cs.request("GET", "/internal/shield/check", headers={"X-Forwarded-For": "203.0.113.88"})
+          r_chk = cs.getresponse()
+          r_chk.read()
+          assert r_chk.status == 403 and r_chk.getheader("x-request-id")
+
+          print("Live containerized Shield Enforce + cross-protocol S3 canary + 403 block passed.")
+          PY
+
+          # 9. Operator CLI unblock clears block live without restart
+          docker compose --profile operator run --rm artexpot-ctl shield unblock 203.0.113.88
+
+          python3 - <<'PY'
+          import http.client
+          cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
+          cs.request("GET", "/internal/shield/check", headers={"X-Forwarded-For": "203.0.113.88"})
+          r_ok = cs.getresponse()
+          r_ok.read()
+          assert r_ok.status == 200, f"expected 200 after CLI unblock, got {r_ok.status}"
+          print("Live containerized Shield CLI unblock verified.")
+          PY
+
+          # 10. Emergency pause (shield mode off) syncs paused=true live without restart, then resume to observe
+          docker compose --profile operator run --rm artexpot-ctl shield mode off
+
+          python3 - <<'PY'
+          import http.client, json
+          cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
+          cs.request("GET", "/internal/shield/status")
+          r_st = cs.getresponse()
+          st = json.loads(r_st.read().decode("utf-8"))
+          assert r_st.status == 200 and st["paused"] is True, f"expected paused=true, got {st}"
+
+          cs.request("GET", "/.env", headers={"X-Forwarded-For": "203.0.113.88"})
+          r_off = cs.getresponse()
+          r_off.read()
+          assert r_off.status == 404, f"expected 404 while mode=off, got {r_off.status}"
+          print("Live containerized Shield mode=off verified.")
+          PY
+
+          docker compose --profile operator run --rm artexpot-ctl shield mode observe
+
+          python3 - <<'PY'
+          import http.client, json
+          cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
+          cs.request("GET", "/internal/shield/status")
+          r_st = cs.getresponse()
+          st = json.loads(r_st.read().decode("utf-8"))
+          assert r_st.status == 200 and st["paused"] is False and st["mode"] == "observe", f"expected observe paused=false, got {st}"
+          print("Live containerized Shield resume to observe verified.")
           PY
 
           docker compose --profile operator run --rm artexpot-ctl list
           docker compose --profile operator run --rm artexpot-ctl selftest
+          docker compose --profile operator run --rm artexpot-ctl shield status
+          docker compose --profile operator run --rm artexpot-ctl shield selftest
 
       - name: Dump compose logs on failure
         if: failure()
