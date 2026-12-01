@@ -237,7 +237,7 @@ impl ReplayCache {
             return Err("bad hello");
         }
         let ts = u64::from_be_bytes(hello[..8].try_into().unwrap()) as i64;
-        if (now - ts).abs() > self.window_secs {
+        if now.abs_diff(ts) > u64::try_from(self.window_secs).unwrap_or(0) {
             return Err("expired hello");
         }
 
@@ -990,5 +990,26 @@ mod tests {
             reloaded.verify_and_record(&key, &h_live, now + 50).unwrap_err(),
             "replayed hello"
         );
+    }
+
+    #[test]
+    fn replay_cache_rejects_extreme_i64_timestamps_without_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let replay_path = tmp.path().join("seen_hellos_extreme.log");
+        let cache = ReplayCache::load(replay_path, HELLO_WINDOW_SECS).unwrap();
+        let key = [0x44u8; 32];
+        let now = 1_764_547_200i64;
+
+        for (i, extreme) in [i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX - 1]
+            .into_iter()
+            .enumerate()
+        {
+            let hello = build_hello(&key, extreme, [i as u8 + 1; 16], 1);
+            assert_eq!(
+                cache.verify_and_record(&key, &hello, now).unwrap_err(),
+                "expired hello",
+                "listener replay cache must reject extreme timestamp {extreme} without overflow"
+            );
+        }
     }
 }
