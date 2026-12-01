@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  formal-verification:
+    name: Formal Verification (TLA+ / everystate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install everystate CLI
+        run: npm install -g everystate@0.4.5
+
+      - name: Run TLA+ model checks (fixed + buggy regressions)
+        run: sh specs/verify.sh
+
+      - name: Verify walkthrough publication checksum
+        run: cd docs/walkthrough && sha256sum -c SHA256SUMS
+
+  rust-and-conformance:
+    name: Rust Clippy, Tests & Live Trace Conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install everystate CLI
+        run: npm install -g everystate@0.4.5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests and live everystate conform checks
+        run: cargo test --workspace
+
+  docker-stack:
+    name: Docker Build & Live Compose Stack Smoke Test
+    runs-on: ubuntu-latest
+    env:
+      ARTEXPOT_PROBE_HOLD_SECS: "1"
+      ARTEXPOT_PASSIVE_LINGER_SECS: "1"
+      ARTEXPOT_INIT_CANARY: "selftest-ci-1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate compose.yaml
+        run: docker compose --profile operator config -q
+
+      - name: Build all four Dockerfile targets
+        run: docker compose --profile operator build
+
+      - name: Start stack and wait for healthy services
+        run: |
+          docker compose up -d --wait --wait-timeout 60
+          docker compose ps
+
+      - name: Smoke-test live containerized server, S3 decoy, TLS tarpit, and operator CLI
+        run: |
+          python3 - <<'PY'
+          import http.client, ssl, socket
+
+          # 1. artexpot-server HTTP decoy sink
+          c = http.client.HTTPConnection("127.0.0.1", 18080, timeout=5)
+          c.request("GET", "/ci-decoy-probe")
+          r = c.getresponse()
+          r.read()
+          assert r.status in (200, 404), f"unexpected server status {r.status}"
+
+          # 2. artexpot-s3 read-only decoy buckets, HEAD Content-Length, and write rejection
+          hdrs = {
+              "Authorization": "AWS4-HMAC-SHA256 Credential=ARTEXPOT_DECOY_BACKUP_RO/20261201/us-east-1/s3/aws4_request"
+          }
+          c2 = http.client.HTTPConnection("127.0.0.1", 18090, timeout=5)
+          c2.request("GET", "/", headers=hdrs)
+          r2 = c2.getresponse()
+          b2 = r2.read()
+          assert r2.status == 200 and b"<Name>backups</Name>" in b2
+
+          c2.request("GET", "/backups/2026/manifest.txt", headers=hdrs)
+          r3 = c2.getresponse()
+          b3 = r3.read()
+          assert r3.status == 200 and b"snapshot_id=decoy-2026-12-01" in b3
+
+          c2.request("HEAD", "/backups/2026/manifest.txt", headers=hdrs)
+          r4 = c2.getresponse()
+          r4.read()
+          assert r4.status == 200 and int(r4.getheader("Content-Length")) == len(b3)
+
+          c2.request("PUT", "/backups/2026/reject.txt", body=b"x", headers=hdrs)
+          r5 = c2.getresponse()
+          r5.read()
+          assert r5.status == 403
+
+          # 3. artexpot-listener passive TLS tarpit returns 0 bytes on invalid 57-byte hello
+          ctx = ssl._create_unverified_context()
+          with socket.create_connection(("127.0.0.1", 62311), timeout=10) as raw:
+              with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+                  tls.sendall(b"X" * 57)
+                  data = tls.recv(1024)
+                  assert data == b"", f"expected 0 bytes from tarpit, got {data!r}"
+
+          print("Live containerized stack HTTP/S3/TLS smoke checks passed.")
+          PY
+
+          docker compose --profile operator run --rm artexpot-ctl list
+          docker compose --profile operator run --rm artexpot-ctl selftest
+
+      - name: Dump compose logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color
+
+      - name: Tear down stack and volumes
+        if: always()
+        run: docker compose --profile operator down -v
