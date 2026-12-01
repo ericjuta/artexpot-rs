@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/artexpot-proto",
+    "crates/artexpot-shield",
     "crates/artexpot-s3",
     "crates/artexpot-server",
     "crates/artexpot-listener",
