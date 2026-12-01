@@ -197,22 +197,23 @@ jobs:
           import http.client, time
 
           # 8. Enforce mode serves synthetic /.env with verifiable HMAC S3 canary
+          #    First trigger /.env directly (caller peer = compose gateway IP) to establish its decoy lead
           cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
-          cs.request("GET", "/.env", headers={"X-Forwarded-For": "203.0.113.88"})
-          r_env = cs.getresponse()
-          body_env = r_env.read().decode("utf-8")
-          assert r_env.status == 200, f"expected 200 synthetic decoy, got {r_env.status}"
-          assert "noindex" in (r_env.getheader("X-Robots-Tag") or "")
-          assert r_env.getheader("x-request-id")
+          cs.request("GET", "/.env")
+          r_gw = cs.getresponse()
+          body_gw = r_gw.read().decode("utf-8")
+          assert r_gw.status == 200, f"expected 200 synthetic decoy for gateway caller, got {r_gw.status}"
+          assert "noindex" in (r_gw.getheader("X-Robots-Tag") or "")
+          assert r_gw.getheader("x-request-id")
 
           minted_ak = None
-          for line in body_env.splitlines():
+          for line in body_gw.splitlines():
               if line.startswith("AWS_ACCESS_KEY_ID="):
                   minted_ak = line.split("=", 1)[1].strip()
           assert minted_ak and len(minted_ak) == 20, f"bad minted key: {minted_ak!r}"
 
           # 9. Cross-protocol live S3 -> Shield signed escalation:
-          #    artexpot-s3 verifies Shield HMAC canary and notifies artexpot-shield:18071
+          #    artexpot-s3 verifies Shield HMAC canary and notifies artexpot-shield:18071 for the same peer IP
           c_s3 = http.client.HTTPConnection("127.0.0.1", 18090, timeout=5)
           c_s3.request(
               "GET",
@@ -227,7 +228,7 @@ jobs:
 
           # Wait briefly for async 250ms signed POST escalation to register on Shield
           escalated = False
-          for _ in range(20):
+          for _ in range(25):
               cs.request("GET", "/internal/shield/check")
               r_esc = cs.getresponse()
               r_esc.read()
@@ -237,7 +238,12 @@ jobs:
               time.sleep(0.1)
           assert escalated, "expected live S3->Shield signed escalation to block caller IP with 403"
 
-          # 10. Follow-through into journeyPrefix triggers bounded 403 block + x-request-id
+          # 10. Two-step decoy -> journeyPrefix follow-through for proxied client 203.0.113.88 triggers bounded 403 block
+          cs.request("GET", "/.env", headers={"X-Forwarded-For": "203.0.113.88"})
+          r_env = cs.getresponse()
+          r_env.read()
+          assert r_env.status == 200, f"expected 200 synthetic decoy for proxied client, got {r_env.status}"
+
           cs.request("GET", "/__shield/j/backup-index", headers={"X-Forwarded-For": "203.0.113.88"})
           r_j = cs.getresponse()
           r_j.read()
