@@ -165,7 +165,7 @@ jobs:
           PY
 
           # 6. Verify internal listener (18071 on artexpot-net) enforces bearer auth & signed S3 bridge
-          docker run --rm --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
+          docker run --rm -i --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
           import http.client, json
 
           def req(method, path, headers=None, body=None):
@@ -258,7 +258,7 @@ jobs:
           PY
 
           # Verify /metrics recorded the S3 canary escalation counter >= 1
-          docker run --rm --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
+          docker run --rm -i --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
           import http.client
           c = http.client.HTTPConnection("artexpot-shield", 18071, timeout=5)
           c.request("GET", "/metrics", headers={"Authorization": "Bearer ci-internal-token-v020"})
@@ -286,7 +286,7 @@ jobs:
 
           # 12. Live shield.json hot-reload (valid update preserves policy.json Enforce; invalid keeps last-known-good)
           SHIELD_VOL=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/artexpot-shield"}}{{.Name}}{{end}}{{end}}' "$SHIELD_CID")
-          docker run --rm --user 10001:10001 -v "$SHIELD_VOL:/var/lib/artexpot-shield" python:3.12-alpine python3 - <<'PY'
+          docker run --rm -i --user 10001:10001 -v "$SHIELD_VOL:/var/lib/artexpot-shield" python:3.12-alpine python3 - <<'PY'
           import json, shutil
           p = "/var/lib/artexpot-shield/shield.json"
           shutil.copyfile(p, p + ".ci-bak")
@@ -305,12 +305,12 @@ jobs:
           for _ in range(30):
               cs.request("GET", "/ci-hotreload-probe", headers={"X-Forwarded-For": "203.0.113.91"})
               r = cs.getresponse()
-              r.read()
-              if r.status == 200:
+              body = r.read().decode("utf-8", errors="replace")
+              if r.status == 200 and "noindex" in (r.getheader("X-Robots-Tag") or "") and "/__shield/j/" in body:
                   reloaded = True
                   break
               time.sleep(0.2)
-          assert reloaded, "expected live shield.json hot-reload to serve /ci-hotreload-probe with 200 while preserving Enforce mode"
+          assert reloaded, "expected live shield.json hot-reload to serve decoy on /ci-hotreload-probe while preserving Enforce mode"
           print("Live shield.json valid hot-reload verified.")
           PY
 
@@ -322,8 +322,8 @@ jobs:
           cs = http.client.HTTPConnection("127.0.0.1", 18070, timeout=5)
           cs.request("GET", "/ci-hotreload-probe", headers={"X-Forwarded-For": "203.0.113.92"})
           r = cs.getresponse()
-          r.read()
-          assert r.status == 200, f"expected last-known-good config preserved on corrupt reload, got {r.status}"
+          body = r.read().decode("utf-8", errors="replace")
+          assert r.status == 200 and "noindex" in (r.getheader("X-Robots-Tag") or "") and "/__shield/j/" in body, f"expected LKG decoy preserved on corrupt reload, got {r.status} {body[:120]}"
           print("Live shield.json corrupt-reload LKG preservation verified.")
           PY
           docker run --rm --user 10001:10001 -v "$SHIELD_VOL:/var/lib/artexpot-shield" alpine sh -c 'mv /var/lib/artexpot-shield/shield.json.ci-bak /var/lib/artexpot-shield/shield.json'
@@ -331,7 +331,7 @@ jobs:
           # 13. Emergency pause (shield mode off) syncs paused=true live without restart, then resume
           docker compose --profile operator run --rm artexpot-ctl shield mode off
 
-          docker run --rm --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
+          docker run --rm -i --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
           import http.client, json
           cs = http.client.HTTPConnection("artexpot-shield", 18071, timeout=5)
           cs.request("GET", "/internal/shield/status", headers={"Authorization": "Bearer ci-internal-token-v020"})
@@ -352,7 +352,7 @@ jobs:
 
           docker compose --profile operator run --rm artexpot-ctl shield mode observe
 
-          docker run --rm --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
+          docker run --rm -i --network "$NET_NAME" python:3.12-alpine python3 - <<'PY'
           import http.client, json
           cs = http.client.HTTPConnection("artexpot-shield", 18071, timeout=5)
           cs.request("GET", "/internal/shield/status", headers={"Authorization": "Bearer ci-internal-token-v020"})
