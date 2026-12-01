@@ -25,6 +25,29 @@ Before writing Rust code, we modeled ArtexPot's state machines in TLA+ (`specs/`
 | 5 | `listener/hp-shelld.py:56` (`seen_hellos`) | `HelloAcceptedAtMostOnce`: replay cache lives only in RAM, so a daemon restart inside the ±120s window accepts a replayed 57-byte HMAC hello. | 4 steps (`TlsListenerBuggy.cfg`) | `ReplayCache` persists every accepted 25-byte hello header hash + expiry to disk with `sync_all()` and reloads unexpired entries on startup. |
 | 6 | `listener/hp-shelld.py:162-169, 234-249, 274` | `NoWriteAfterClose`: `serve()` closes `s.log` in `finally:` while `on_ctl()` holds a reference waiting on `s.lock`, permitting writes to a closed transcript handle. | 6 steps (`TlsListenerBuggyClose.cfg`) | `GuardedTranscript` guards `closed` and `Option<File>` behind one `Mutex`; `close()` flushes, drops the handle, and flips `closed = true` atomically. |
 
+## Architecture Walkthrough
+
+An interactive [Isodia](https://github.com/ericjuta/isodia-mcp) architecture walkthrough lives under [`docs/walkthrough/`](docs/walkthrough/):
+
+- Publication snapshot: [`docs/walkthrough/artexpot-rs-v1.json`](docs/walkthrough/artexpot-rs-v1.json) (checksum in [`docs/walkthrough/SHA256SUMS`](docs/walkthrough/SHA256SUMS))
+- Source model & manifest: [`docs/walkthrough/artexpot-rs.isoflow.json`](docs/walkthrough/artexpot-rs.isoflow.json), [`docs/walkthrough/artexpot-rs.walkthrough.json`](docs/walkthrough/artexpot-rs.walkthrough.json)
+
+| Step | View | Focus | Preview |
+|---|---|---|---|
+| 1. `defensive-overview` | Defensive Overview | `artexpot-server` | [`defensive-overview.png`](docs/walkthrough/cards/defensive-overview.png) |
+| 2. `canary-handshake` | Canary Handshake & Flock | `StateStore (flock)` | [`canary-handshake.png`](docs/walkthrough/cards/canary-handshake.png) |
+| 3. `atomic-session-state` | Atomic Session State | `SessionEngine` | [`atomic-session-state.png`](docs/walkthrough/cards/atomic-session-state.png) |
+| 4. `s3-decoy-store` | Read-Only S3 Decoy | `artexpot-s3` | [`s3-decoy-store.png`](docs/walkthrough/cards/s3-decoy-store.png) |
+| 5. `passive-tls-tarpit` | Passive TLS Tarpit | `ReplayCache` | [`passive-tls-tarpit.png`](docs/walkthrough/cards/passive-tls-tarpit.png) |
+| 6. `formal-verification` | Formal Verification & Conformance | `everystate CLI` | [`formal-verification.png`](docs/walkthrough/cards/formal-verification.png) |
+
+Preview interactively with `isodia-mcp`:
+
+```sh
+ISODIA_WALKTHROUGHS_DIR="$(pwd)/docs/walkthrough" bun start
+# Open http://localhost:4400/w/artexpot-rs-v1
+```
+
 ## Workspace Layout
 
 ```text

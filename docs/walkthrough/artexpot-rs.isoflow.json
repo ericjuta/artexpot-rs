@@ -1,0 +1,1501 @@
+{
+  "version": "",
+  "title": "artexpot-rs defensive architecture",
+  "description": "Formally verified, defensive-only Rust rewrite of honeypot telemetry, decoy S3 storage, and passive TLS tarpit infrastructure from NebuSec/ArtexPot.",
+  "items": [
+    {
+      "id": "probes",
+      "name": "Inbound Probes",
+      "description": "<p>Untrusted network peers probing the HTTP callback endpoint, decoy S3 object store, or passive TLS tarpit. Every surface treats inbound bytes as untrusted telemetry and never returns executable code or remote commands.</p>",
+      "icon": "globe"
+    },
+    {
+      "id": "artexpot-server",
+      "name": "artexpot-server",
+      "description": "<p>Axum HTTP callback sink and decoy router in <code>crates/artexpot-server/src/lib.rs</code>. Serves inert decoy responses to unauthenticated callers and forwards 0x01/0x02 binary frames on the configured telemetry path to <code>SessionEngine</code>.</p>",
+      "icon": "gateway"
+    },
+    {
+      "id": "artexpot-proto",
+      "name": "artexpot-proto",
+      "description": "<p>Core defensive protocol library in <code>crates/artexpot-proto/</code> implementing MODP-2048 DH, SHA256-CTR + HMAC-SHA256 AEAD, RSA-3072 signing, the lab canary gate, POSIX <code>flock</code> state management, <code>SessionEngine</code>, and live JSONL <code>TraceRecorder</code>.</p>",
+      "icon": "service"
+    },
+    {
+      "id": "artexpot-s3",
+      "name": "artexpot-s3",
+      "description": "<p>Read-only S3 decoy server in <code>crates/artexpot-s3/src/lib.rs</code>. Extracts SigV4/SigV2 access keys, serves <code>ListBuckets</code>, <code>ListObjectsV2</code>, <code>GET</code>, and <code>HEAD</code> (preserving real <code>Content-Length</code>), blocks all write verbs with 403, and logs JSONL access telemetry.</p>",
+      "icon": "bucket"
+    },
+    {
+      "id": "artexpot-listener",
+      "name": "artexpot-listener",
+      "description": "<p>Strictly passive TLS 1.2+ probe recorder and tarpit in <code>crates/artexpot-listener/src/lib.rs</code>. Enforces <code>0o700</code>/<code>0o600</code> key and token permissions, holds invalid or replayed probes silently with 0 bytes returned, and records allowlisted peer telemetry without ever sending commands.</p>",
+      "icon": "firewall"
+    },
+    {
+      "id": "artexpot-ctl",
+      "name": "artexpot-ctl",
+      "description": "<p>Operator CLI in <code>crates/artexpot-ctl/src/main.rs</code> providing <code>keygen</code>, <code>init</code>, <code>register</code>, <code>unregister</code>, <code>list</code>, <code>timeline</code>, and loopback <code>selftest</code>. Shares the same POSIX <code>flock</code> lock file as <code>artexpot-server</code>.</p>",
+      "icon": "desktop"
+    },
+    {
+      "id": "canary-gate",
+      "name": "Lab Canary Gate",
+      "description": "<p>Strict canary, directive ID, and 32-char lowercase hex session ID validators in <code>crates/artexpot-proto/src/gate.rs</code>. Restricts handshakes to lab-gated identifiers (<code>artexcanary-i[0-9]-[0-9a-f]{8}</code> or <code>selftest-[A-Za-z0-9-]+</code>).</p>",
+      "icon": "shield"
+    },
+    {
+      "id": "dh-crypto",
+      "name": "MODP-2048 DH",
+      "description": "<p>RFC 3526 Group 14 Diffie-Hellman handshake in <code>crates/artexpot-proto/src/crypto.rs</code>. Rejects trivial public values (<code>A &lt;= 1</code> or <code>A &gt;= p - 1</code>) and derives session IDs and directional AEAD keys via domain-separated SHA-256.</p>",
+      "icon": "key"
+    },
+    {
+      "id": "state-store",
+      "name": "StateStore (flock)",
+      "description": "<p>Cross-process state coordinator in <code>crates/artexpot-proto/src/state.rs</code>. Acquires an exclusive POSIX <code>flock</code> across server and CLI operations, tracks monotonic per-canary generations, and upholds <code>NoZombieRegistration</code> and <code>NoLostForceRegister</code> from <code>specs/CanaryHandshake.tla</code>.</p>",
+      "icon": "lock"
+    },
+    {
+      "id": "hsa-replay",
+      "name": "hsA.txt Replay Log",
+      "description": "<p>Append-only SHA-256 digest log of accepted Diffie-Hellman public values <code>A</code>. Reloaded under <code>flock</code> inside <code>SessionEngine::handle_handshake</code> so multiple server instances reject replayed handshakes immediately without restart.</p>",
+      "icon": "document"
+    },
+    {
+      "id": "session-engine",
+      "name": "SessionEngine",
+      "description": "<p>Authenticated frame processor in <code>crates/artexpot-proto/src/session.rs</code>. Returns an inert telemetry descriptor on 0x01 handshakes, delivers queued tasks atomically on 0x02 polls, and enforces write-once result storage verified against <code>specs/SessionServer.tla</code>.</p>",
+      "icon": "service"
+    },
+    {
+      "id": "aead-cipher",
+      "name": "SHA256-CTR + HMAC",
+      "description": "<p>Encrypt-then-MAC session framing in <code>crates/artexpot-proto/src/crypto.rs</code> with constant-time HMAC verification and strictly monotonic sequence numbers (<code>q &gt; last_seq</code>) preventing replay and tampering.</p>",
+      "icon": "key"
+    },
+    {
+      "id": "task-queue",
+      "name": "queue/ -> delivered/",
+      "description": "<p>Per-session directive directories managed atomically under both the session mutex and POSIX <code>flock</code>. Eliminates upstream <code>NoSilentTaskLoss</code> races during concurrent poll requests.</p>",
+      "icon": "queue"
+    },
+    {
+      "id": "results-store",
+      "name": "Write-Once Results",
+      "description": "<p>Per-directive result files created with <code>O_CREAT | O_EXCL</code> (<code>create_new(true)</code>) and unique PID-plus-counter temp paths for atomic JSON writes. Upholds <code>NoTempFileCollision</code> and write-once immutability.</p>",
+      "icon": "document"
+    },
+    {
+      "id": "timeline-log",
+      "name": "Timeline & Alerts",
+      "description": "<p>Append-only JSONL audit logs (<code>timeline.jsonl</code> and <code>alerts.jsonl</code>) written by <code>StateStore</code> for handshakes, replays, canary registrations, and alert triggers.</p>",
+      "icon": "log"
+    },
+    {
+      "id": "symlink-guard",
+      "name": "Path & Symlink Guard",
+      "description": "<p>Containment checks in <code>crates/artexpot-s3/src/lib.rs</code> (<code>walk_bucket_files</code> and <code>handle_s3</code>). Uses non-following <code>entry.file_type()</code> and <code>symlink_metadata()</code> plus canonical root containment so symlinks, directory cycles, and traversal segments return 404 <code>NoSuchKey</code>.</p>",
+      "icon": "shield"
+    },
+    {
+      "id": "bucket-root",
+      "name": "Decoy Bucket Root",
+      "description": "<p>Read-only filesystem directory tree holding static decoy buckets and objects served with deterministic ETag and timestamp metadata.</p>",
+      "icon": "folder"
+    },
+    {
+      "id": "s3-access-log",
+      "name": "s3_access.jsonl",
+      "description": "<p>Structured JSONL access log written by <code>artexpot-s3</code> via Axum <code>ConnectInfo&lt;SocketAddr&gt;</code> recording UTC timestamp, peer IP, HTTP method, path, status code, matched decoy credential source (<code>cred_src</code>), and user agent.</p>",
+      "icon": "log"
+    },
+    {
+      "id": "replay-cache",
+      "name": "ReplayCache",
+      "description": "<p>Disk-backed 57-byte HMAC hello replay cache in <code>crates/artexpot-listener/src/lib.rs</code>. Persists header digests and expiry timestamps to <code>seen_hellos.log</code> with <code>sync_all()</code> and reloads unexpired entries on restart, upholding <code>HelloAcceptedAtMostOnce</code> in <code>specs/TlsListener.tla</code>.</p>",
+      "icon": "cache"
+    },
+    {
+      "id": "guarded-transcript",
+      "name": "GuardedTranscript",
+      "description": "<p>Mutex-guarded passive session transcript handle in <code>crates/artexpot-listener/src/lib.rs</code>. Flips <code>closed = true</code>, flushes, and drops the underlying file atomically under one lock, upholding <code>NoWriteAfterClose</code> in <code>specs/TlsListener.tla</code>.</p>",
+      "icon": "lock"
+    },
+    {
+      "id": "sessions-log",
+      "name": "sessions.jsonl",
+      "description": "<p>Passive listener session index classifying each TLS connection as <code>probe</code> (invalid/replayed hello, 0 bytes sent), <code>seen</code> (valid hello outside allowlist, 0 bytes sent), or <code>open</code>/<code>recorded</code> (allowlisted peer telemetry captured).</p>",
+      "icon": "log"
+    },
+    {
+      "id": "tla-specs",
+      "name": "TLA+ Specs (specs/)",
+      "description": "<p>Three formal models (<code>SessionServer.tla</code>, <code>CanaryHandshake.tla</code>, <code>TlsListener.tla</code>) plus 3 passing fixed configs and 6 buggy configs reproducing upstream concurrency and persistence defects in <code>specs/verify.sh</code>.</p>",
+      "icon": "code"
+    },
+    {
+      "id": "trace-recorder",
+      "name": "TraceRecorder",
+      "description": "<p>Production JSONL trace recorder in <code>crates/artexpot-proto/src/trace.rs</code> wired directly into <code>StateStore</code>, <code>SessionEngine</code>, <code>ReplayCache</code>, and <code>GuardedTranscript</code> with zero test-side action stubs.</p>",
+      "icon": "storage"
+    },
+    {
+      "id": "everystate",
+      "name": "everystate CLI",
+      "description": "<p>Exhaustive TLA+ model checker and trace conformance verifier invoked by <code>sh specs/verify.sh</code> (9/9 expected verdicts) and <code>crates/artexpot-ctl/tests/conformance.rs</code> (<code>everystate conform</code> against all three fixed TLA+ specs).</p>",
+      "icon": "pipeline"
+    }
+  ],
+  "views": [
+    {
+      "id": "overview",
+      "name": "Defensive Overview",
+      "items": [
+        {
+          "id": "probes",
+          "tile": {
+            "x": 0,
+            "y": -3
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-server",
+          "tile": {
+            "x": -4,
+            "y": -12
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-s3",
+          "tile": {
+            "x": 0,
+            "y": -12
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-listener",
+          "tile": {
+            "x": 4,
+            "y": -12
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-proto",
+          "tile": {
+            "x": -4,
+            "y": -20
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-ctl",
+          "tile": {
+            "x": 3,
+            "y": -20
+          },
+          "labelHeight": 80
+        }
+      ],
+      "rectangles": [
+        {
+          "id": "edge",
+          "color": "color4",
+          "from": {
+            "x": -2,
+            "y": -4
+          },
+          "to": {
+            "x": 5,
+            "y": 1
+          }
+        },
+        {
+          "id": "services",
+          "color": "color1",
+          "from": {
+            "x": -6,
+            "y": -14
+          },
+          "to": {
+            "x": 6,
+            "y": -8
+          }
+        },
+        {
+          "id": "core",
+          "color": "color6",
+          "from": {
+            "x": -6,
+            "y": -22
+          },
+          "to": {
+            "x": -1,
+            "y": -16
+          }
+        },
+        {
+          "id": "operator",
+          "color": "color3",
+          "from": {
+            "x": 1,
+            "y": -22
+          },
+          "to": {
+            "x": 6,
+            "y": -16
+          }
+        }
+      ],
+      "connectors": [
+        {
+          "id": "ov-1",
+          "description": "HTTP decoy/v2",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ov-1:0",
+              "ref": {
+                "item": "probes"
+              }
+            },
+            {
+              "id": "ov-1:1",
+              "ref": {
+                "item": "artexpot-server"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ov-2",
+          "description": "S3 GET/HEAD",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ov-2:0",
+              "ref": {
+                "item": "probes"
+              }
+            },
+            {
+              "id": "ov-2:1",
+              "ref": {
+                "item": "artexpot-s3"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ov-3",
+          "description": "TLS 1.2+",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ov-3:0",
+              "ref": {
+                "item": "probes"
+              }
+            },
+            {
+              "id": "ov-3:1",
+              "ref": {
+                "item": "artexpot-listener"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ov-4",
+          "description": "0x01 / 0x02",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ov-4:0",
+              "ref": {
+                "item": "artexpot-server"
+              }
+            },
+            {
+              "id": "ov-4:1",
+              "ref": {
+                "item": "artexpot-proto"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ov-5",
+          "description": "flock CLI",
+          "color": "slate",
+          "style": "DASHED",
+          "anchors": [
+            {
+              "id": "ov-5:0",
+              "ref": {
+                "item": "artexpot-ctl"
+              }
+            },
+            {
+              "id": "ov-5:1",
+              "ref": {
+                "item": "artexpot-proto"
+              }
+            }
+          ]
+        }
+      ],
+      "textBoxes": [
+        {
+          "id": "edge-label",
+          "tile": {
+            "x": -1,
+            "y": 0
+          },
+          "content": "Untrusted Network",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "services-label",
+          "tile": {
+            "x": -5,
+            "y": -9
+          },
+          "content": "Defensive Surfaces",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "core-label",
+          "tile": {
+            "x": -5,
+            "y": -17
+          },
+          "content": "Shared Core",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "operator-label",
+          "tile": {
+            "x": 2,
+            "y": -17
+          },
+          "content": "Operator CLI",
+          "fontSize": 0.6,
+          "orientation": "X"
+        }
+      ]
+    },
+    {
+      "id": "canary-handshake",
+      "name": "Canary Handshake & Flock",
+      "items": [
+        {
+          "id": "artexpot-server",
+          "tile": {
+            "x": 0,
+            "y": -3
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "canary-gate",
+          "tile": {
+            "x": 0,
+            "y": -11
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "dh-crypto",
+          "tile": {
+            "x": 5,
+            "y": -11
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "state-store",
+          "tile": {
+            "x": 5,
+            "y": -20
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "hsa-replay",
+          "tile": {
+            "x": -2,
+            "y": -20
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-ctl",
+          "tile": {
+            "x": 12,
+            "y": -20
+          },
+          "labelHeight": 80
+        }
+      ],
+      "rectangles": [
+        {
+          "id": "ingress",
+          "color": "color1",
+          "from": {
+            "x": -2,
+            "y": -4
+          },
+          "to": {
+            "x": 3,
+            "y": 1
+          }
+        },
+        {
+          "id": "protocol",
+          "color": "color6",
+          "from": {
+            "x": -2,
+            "y": -13
+          },
+          "to": {
+            "x": 7,
+            "y": -7
+          }
+        },
+        {
+          "id": "persistence",
+          "color": "color3",
+          "from": {
+            "x": -4,
+            "y": -22
+          },
+          "to": {
+            "x": 7,
+            "y": -16
+          }
+        },
+        {
+          "id": "operator",
+          "color": "color2",
+          "from": {
+            "x": 9,
+            "y": -22
+          },
+          "to": {
+            "x": 16,
+            "y": -16
+          }
+        }
+      ],
+      "connectors": [
+        {
+          "id": "ch-1",
+          "description": "0x01 frame",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ch-1:0",
+              "ref": {
+                "item": "artexpot-server"
+              }
+            },
+            {
+              "id": "ch-1:1",
+              "ref": {
+                "item": "canary-gate"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ch-2",
+          "description": "canary valid",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ch-2:0",
+              "ref": {
+                "item": "canary-gate"
+              }
+            },
+            {
+              "id": "ch-2:1",
+              "ref": {
+                "item": "dh-crypto"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ch-3",
+          "description": "acquire flock",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ch-3:0",
+              "ref": {
+                "item": "dh-crypto"
+              }
+            },
+            {
+              "id": "ch-3:1",
+              "ref": {
+                "item": "state-store"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ch-4",
+          "description": "reload & append",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ch-4:0",
+              "ref": {
+                "item": "state-store"
+              }
+            },
+            {
+              "id": "ch-4:1",
+              "ref": {
+                "item": "hsa-replay"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ch-5",
+          "description": "register / unregister",
+          "color": "slate",
+          "style": "DASHED",
+          "anchors": [
+            {
+              "id": "ch-5:0",
+              "ref": {
+                "item": "artexpot-ctl"
+              }
+            },
+            {
+              "id": "ch-5:1",
+              "ref": {
+                "item": "state-store"
+              }
+            }
+          ]
+        }
+      ],
+      "textBoxes": [
+        {
+          "id": "ingress-label",
+          "tile": {
+            "x": -1,
+            "y": 0
+          },
+          "content": "HTTP Sink",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "protocol-label",
+          "tile": {
+            "x": -1,
+            "y": -8
+          },
+          "content": "Gate & Key Exchange",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "persistence-label",
+          "tile": {
+            "x": -3,
+            "y": -17
+          },
+          "content": "Serialized State",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "operator-label",
+          "tile": {
+            "x": 10,
+            "y": -17
+          },
+          "content": "Operator Process",
+          "fontSize": 0.6,
+          "orientation": "X"
+        }
+      ]
+    },
+    {
+      "id": "session-state",
+      "name": "Atomic Session State",
+      "items": [
+        {
+          "id": "artexpot-server",
+          "tile": {
+            "x": 0,
+            "y": -3
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "session-engine",
+          "tile": {
+            "x": 0,
+            "y": -11
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "aead-cipher",
+          "tile": {
+            "x": 5,
+            "y": -11
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "task-queue",
+          "tile": {
+            "x": -4,
+            "y": -20
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "results-store",
+          "tile": {
+            "x": 0,
+            "y": -20
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "timeline-log",
+          "tile": {
+            "x": 4,
+            "y": -20
+          },
+          "labelHeight": 80
+        }
+      ],
+      "rectangles": [
+        {
+          "id": "ingress",
+          "color": "color1",
+          "from": {
+            "x": -2,
+            "y": -4
+          },
+          "to": {
+            "x": 3,
+            "y": 1
+          }
+        },
+        {
+          "id": "engine",
+          "color": "color6",
+          "from": {
+            "x": -2,
+            "y": -13
+          },
+          "to": {
+            "x": 7,
+            "y": -7
+          }
+        },
+        {
+          "id": "state",
+          "color": "color3",
+          "from": {
+            "x": -6,
+            "y": -22
+          },
+          "to": {
+            "x": 6,
+            "y": -16
+          }
+        }
+      ],
+      "connectors": [
+        {
+          "id": "ss-1",
+          "description": "0x02 frame",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ss-1:0",
+              "ref": {
+                "item": "artexpot-server"
+              }
+            },
+            {
+              "id": "ss-1:1",
+              "ref": {
+                "item": "session-engine"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ss-2",
+          "description": "verify & seal",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ss-2:0",
+              "ref": {
+                "item": "session-engine"
+              }
+            },
+            {
+              "id": "ss-2:1",
+              "ref": {
+                "item": "aead-cipher"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ss-3",
+          "description": "locked move",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ss-3:0",
+              "ref": {
+                "item": "session-engine"
+              }
+            },
+            {
+              "id": "ss-3:1",
+              "ref": {
+                "item": "task-queue"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ss-4",
+          "description": "O_CREAT | O_EXCL",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ss-4:0",
+              "ref": {
+                "item": "session-engine"
+              }
+            },
+            {
+              "id": "ss-4:1",
+              "ref": {
+                "item": "results-store"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ss-5",
+          "description": "audit events",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "ss-5:0",
+              "ref": {
+                "item": "session-engine"
+              }
+            },
+            {
+              "id": "ss-5:1",
+              "ref": {
+                "item": "timeline-log"
+              }
+            }
+          ]
+        }
+      ],
+      "textBoxes": [
+        {
+          "id": "ingress-label",
+          "tile": {
+            "x": -1,
+            "y": 0
+          },
+          "content": "HTTP Sink",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "engine-label",
+          "tile": {
+            "x": -1,
+            "y": -8
+          },
+          "content": "Session Engine",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "state-label",
+          "tile": {
+            "x": -5,
+            "y": -17
+          },
+          "content": "Atomic Disk State",
+          "fontSize": 0.6,
+          "orientation": "X"
+        }
+      ]
+    },
+    {
+      "id": "s3-decoy",
+      "name": "Read-Only S3 Decoy",
+      "items": [
+        {
+          "id": "probes",
+          "tile": {
+            "x": 0,
+            "y": -3
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-s3",
+          "tile": {
+            "x": 0,
+            "y": -11
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "symlink-guard",
+          "tile": {
+            "x": 0,
+            "y": -18
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "bucket-root",
+          "tile": {
+            "x": 0,
+            "y": -26
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "s3-access-log",
+          "tile": {
+            "x": 7,
+            "y": -11
+          },
+          "labelHeight": 80
+        }
+      ],
+      "rectangles": [
+        {
+          "id": "edge",
+          "color": "color4",
+          "from": {
+            "x": -2,
+            "y": -4
+          },
+          "to": {
+            "x": 4,
+            "y": 1
+          }
+        },
+        {
+          "id": "decoy",
+          "color": "color1",
+          "from": {
+            "x": -2,
+            "y": -19
+          },
+          "to": {
+            "x": 4,
+            "y": -7
+          }
+        },
+        {
+          "id": "storage",
+          "color": "color3",
+          "from": {
+            "x": -2,
+            "y": -27
+          },
+          "to": {
+            "x": 4,
+            "y": -22
+          }
+        },
+        {
+          "id": "telemetry",
+          "color": "color7",
+          "from": {
+            "x": 6,
+            "y": -13
+          },
+          "to": {
+            "x": 12,
+            "y": -7
+          }
+        }
+      ],
+      "connectors": [
+        {
+          "id": "s3-1",
+          "description": "SigV4 / SigV2",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "s3-1:0",
+              "ref": {
+                "item": "probes"
+              }
+            },
+            {
+              "id": "s3-1:1",
+              "ref": {
+                "item": "artexpot-s3"
+              }
+            }
+          ]
+        },
+        {
+          "id": "s3-2",
+          "description": "no symlinks",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "s3-2:0",
+              "ref": {
+                "item": "artexpot-s3"
+              }
+            },
+            {
+              "id": "s3-2:1",
+              "ref": {
+                "item": "symlink-guard"
+              }
+            }
+          ]
+        },
+        {
+          "id": "s3-3",
+          "description": "read-only",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "s3-3:0",
+              "ref": {
+                "item": "symlink-guard"
+              }
+            },
+            {
+              "id": "s3-3:1",
+              "ref": {
+                "item": "bucket-root"
+              }
+            }
+          ]
+        },
+        {
+          "id": "s3-4",
+          "description": "JSONL log",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "s3-4:0",
+              "ref": {
+                "item": "artexpot-s3"
+              }
+            },
+            {
+              "id": "s3-4:1",
+              "ref": {
+                "item": "s3-access-log"
+              }
+            }
+          ]
+        }
+      ],
+      "textBoxes": [
+        {
+          "id": "edge-label",
+          "tile": {
+            "x": -1,
+            "y": 0
+          },
+          "content": "Untrusted Client",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "decoy-label",
+          "tile": {
+            "x": -1,
+            "y": -8
+          },
+          "content": "S3 Decoy & Guard",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "storage-label",
+          "tile": {
+            "x": -1,
+            "y": -23
+          },
+          "content": "Static Decoys",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "telemetry-label",
+          "tile": {
+            "x": 7,
+            "y": -8
+          },
+          "content": "Access Telemetry",
+          "fontSize": 0.6,
+          "orientation": "X"
+        }
+      ]
+    },
+    {
+      "id": "tls-tarpit",
+      "name": "Passive TLS Tarpit",
+      "items": [
+        {
+          "id": "probes",
+          "tile": {
+            "x": 0,
+            "y": -3
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-listener",
+          "tile": {
+            "x": 0,
+            "y": -11
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "replay-cache",
+          "tile": {
+            "x": 5,
+            "y": -11
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "guarded-transcript",
+          "tile": {
+            "x": -2,
+            "y": -20
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "sessions-log",
+          "tile": {
+            "x": 3,
+            "y": -20
+          },
+          "labelHeight": 80
+        }
+      ],
+      "rectangles": [
+        {
+          "id": "edge",
+          "color": "color4",
+          "from": {
+            "x": -2,
+            "y": -4
+          },
+          "to": {
+            "x": 3,
+            "y": 1
+          }
+        },
+        {
+          "id": "listener",
+          "color": "color2",
+          "from": {
+            "x": -2,
+            "y": -13
+          },
+          "to": {
+            "x": 7,
+            "y": -7
+          }
+        },
+        {
+          "id": "recording",
+          "color": "color7",
+          "from": {
+            "x": -4,
+            "y": -22
+          },
+          "to": {
+            "x": 5,
+            "y": -16
+          }
+        }
+      ],
+      "connectors": [
+        {
+          "id": "tls-1",
+          "description": "57B HMAC hello",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "tls-1:0",
+              "ref": {
+                "item": "probes"
+              }
+            },
+            {
+              "id": "tls-1:1",
+              "ref": {
+                "item": "artexpot-listener"
+              }
+            }
+          ]
+        },
+        {
+          "id": "tls-2",
+          "description": "verify & fsync",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "tls-2:0",
+              "ref": {
+                "item": "artexpot-listener"
+              }
+            },
+            {
+              "id": "tls-2:1",
+              "ref": {
+                "item": "replay-cache"
+              }
+            }
+          ]
+        },
+        {
+          "id": "tls-3",
+          "description": "allowlisted peer",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "tls-3:0",
+              "ref": {
+                "item": "artexpot-listener"
+              }
+            },
+            {
+              "id": "tls-3:1",
+              "ref": {
+                "item": "guarded-transcript"
+              }
+            }
+          ]
+        },
+        {
+          "id": "tls-4",
+          "description": "probe / seen / recorded",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "tls-4:0",
+              "ref": {
+                "item": "artexpot-listener"
+              }
+            },
+            {
+              "id": "tls-4:1",
+              "ref": {
+                "item": "sessions-log"
+              }
+            }
+          ]
+        }
+      ],
+      "textBoxes": [
+        {
+          "id": "edge-label",
+          "tile": {
+            "x": -1,
+            "y": 0
+          },
+          "content": "Inbound Peer",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "listener-label",
+          "tile": {
+            "x": -1,
+            "y": -8
+          },
+          "content": "TLS Tarpit & Replay Cache",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "recording-label",
+          "tile": {
+            "x": -3,
+            "y": -17
+          },
+          "content": "Guarded Telemetry",
+          "fontSize": 0.6,
+          "orientation": "X"
+        }
+      ]
+    },
+    {
+      "id": "formal-verification",
+      "name": "Formal Verification & Conformance",
+      "items": [
+        {
+          "id": "tla-specs",
+          "tile": {
+            "x": -6,
+            "y": -10
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-proto",
+          "tile": {
+            "x": 1,
+            "y": -4
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "artexpot-listener",
+          "tile": {
+            "x": 6,
+            "y": -4
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "trace-recorder",
+          "tile": {
+            "x": 3,
+            "y": -10
+          },
+          "labelHeight": 80
+        },
+        {
+          "id": "everystate",
+          "tile": {
+            "x": 0,
+            "y": -19
+          },
+          "labelHeight": 80
+        }
+      ],
+      "rectangles": [
+        {
+          "id": "specs",
+          "color": "color2",
+          "from": {
+            "x": -8,
+            "y": -12
+          },
+          "to": {
+            "x": -3,
+            "y": -6
+          }
+        },
+        {
+          "id": "runtime",
+          "color": "color6",
+          "from": {
+            "x": -1,
+            "y": -12
+          },
+          "to": {
+            "x": 8,
+            "y": 0
+          }
+        },
+        {
+          "id": "verifier",
+          "color": "color5",
+          "from": {
+            "x": -2,
+            "y": -21
+          },
+          "to": {
+            "x": 3,
+            "y": -15
+          }
+        }
+      ],
+      "connectors": [
+        {
+          "id": "fv-1",
+          "description": "9 model configs",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "fv-1:0",
+              "ref": {
+                "item": "tla-specs"
+              }
+            },
+            {
+              "id": "fv-1:1",
+              "ref": {
+                "item": "everystate"
+              }
+            }
+          ]
+        },
+        {
+          "id": "fv-2",
+          "description": "proto trace",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "fv-2:0",
+              "ref": {
+                "item": "artexpot-proto"
+              }
+            },
+            {
+              "id": "fv-2:1",
+              "ref": {
+                "item": "trace-recorder"
+              }
+            }
+          ]
+        },
+        {
+          "id": "fv-3",
+          "description": "listener trace",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "fv-3:0",
+              "ref": {
+                "item": "artexpot-listener"
+              }
+            },
+            {
+              "id": "fv-3:1",
+              "ref": {
+                "item": "trace-recorder"
+              }
+            }
+          ]
+        },
+        {
+          "id": "fv-4",
+          "description": "conform check",
+          "color": "slate",
+          "anchors": [
+            {
+              "id": "fv-4:0",
+              "ref": {
+                "item": "trace-recorder"
+              }
+            },
+            {
+              "id": "fv-4:1",
+              "ref": {
+                "item": "everystate"
+              }
+            }
+          ]
+        }
+      ],
+      "textBoxes": [
+        {
+          "id": "specs-label",
+          "tile": {
+            "x": -7,
+            "y": -7
+          },
+          "content": "Formal Models",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "runtime-label",
+          "tile": {
+            "x": 0,
+            "y": -1
+          },
+          "content": "Production Trace Emission",
+          "fontSize": 0.6,
+          "orientation": "X"
+        },
+        {
+          "id": "verifier-label",
+          "tile": {
+            "x": -1,
+            "y": -16
+          },
+          "content": "Model Checker",
+          "fontSize": 0.6,
+          "orientation": "X"
+        }
+      ]
+    }
+  ],
+  "icons": [],
+  "colors": [
+    {
+      "id": "color1",
+      "value": "#d1d9ec"
+    },
+    {
+      "id": "color2",
+      "value": "#dcd4ed"
+    },
+    {
+      "id": "color3",
+      "value": "#f2e7c4"
+    },
+    {
+      "id": "color4",
+      "value": "#f1d1ca"
+    },
+    {
+      "id": "color5",
+      "value": "#f5ddc5"
+    },
+    {
+      "id": "color6",
+      "value": "#d0e4ca"
+    },
+    {
+      "id": "color7",
+      "value": "#cde5df"
+    },
+    {
+      "id": "slate",
+      "value": "#5c6672"
+    }
+  ]
+}

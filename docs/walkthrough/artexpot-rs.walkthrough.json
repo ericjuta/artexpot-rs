@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "title": "artexpot-rs defensive architecture",
+  "articleUrl": "https://github.com/ericjuta/artexpot-rs",
+  "views": [
+    "overview",
+    "canary-handshake",
+    "session-state",
+    "s3-decoy",
+    "tls-tarpit",
+    "formal-verification"
+  ],
+  "steps": [
+    {
+      "id": "defensive-overview",
+      "title": "Five defensive crates, zero offensive paths",
+      "body": "artexpot-rs rewrites the defensive telemetry, decoy, and listener infrastructure from NebuSec/ArtexPot while excluding every offensive implant, loader, dropper, and remote execution path. Inbound HTTP probes terminate at artexpot-server, which serves inert decoy responses and delegates authenticated telemetry frames to artexpot-proto, while artexpot-s3 and artexpot-listener handle read-only decoy storage and passive TLS tarpitting. Operators manage registrations and loopback self-tests through artexpot-ctl against the same flock-backed state directory.",
+      "view": "overview",
+      "component": "artexpot-server"
+    },
+    {
+      "id": "canary-handshake",
+      "title": "Serialized handshakes eliminate zombie canaries",
+      "body": "Every 0x01 handshake passes the Lab Canary Gate and derives directional keys via MODP-2048 Diffie-Hellman before mutating state. StateStore (flock) serializes registration reads, writes, and hsA.txt replay checks across artexpot-server and artexpot-ctl using an exclusive POSIX flock. Persisted per-canary generation counters and under-lock hsA.txt reloads prevent zombie resurrections after unregister, lost force-registrations, and replay across concurrent server instances.",
+      "view": "canary-handshake",
+      "component": "state-store"
+    },
+    {
+      "id": "atomic-session-state",
+      "title": "Atomic delivery and write-once results",
+      "body": "Authenticated 0x02 frames are verified with HMAC-SHA256 and decrypted with SHA256-CTR inside SessionEngine before touching disk queues. Poll requests enumerate directives and move them from queue/ to delivered/ under both the session mutex and POSIX flock, eliminating silent task loss under concurrent polls. Result submissions validate canary, 32-hex sid, and directive ids before writing with O_CREAT | O_EXCL and unique temp paths so duplicate results never overwrite the first write.",
+      "view": "session-state",
+      "component": "session-engine"
+    },
+    {
+      "id": "s3-decoy-store",
+      "title": "Read-only S3 decoy with symlink defense",
+      "body": "artexpot-s3 emulates read-only S3 bucket listings and object reads while rejecting all write methods with 403 AccessDenied. Both directory walks and object lookups inspect non-following file metadata and canonical paths in Path & Symlink Guard so symlinks, symlink cycles, and traversal paths return 404 NoSuchKey while HEAD preserves the true Content-Length. Every request writes a JSONL telemetry line with peer IP, method, status, decoy credential source, and user agent.",
+      "view": "s3-decoy",
+      "component": "artexpot-s3"
+    },
+    {
+      "id": "passive-tls-tarpit",
+      "title": "Passive TLS tarpit with durable replay defense",
+      "body": "artexpot-listener terminates TLS 1.2+ with 0o700 and 0o600 protected key material and validates each 57-byte HMAC hello without ever sending commands to peers. ReplayCache hashes and flushes every accepted hello header to seen_hellos.log with sync_all() and reloads unexpired entries on restart, upholding HelloAcceptedAtMostOnce across restarts. Allowlisted peers record inbound telemetry through GuardedTranscript, whose single mutex drops the file handle and flips closed atomically to block writes after close.",
+      "view": "tls-tarpit",
+      "component": "replay-cache"
+    },
+    {
+      "id": "formal-verification",
+      "title": "TLA+ proofs wired directly to production traces",
+      "body": "Three TLA+ specifications model the session engine, canary handshake, and passive TLS listener alongside six buggy configurations that reproduce upstream concurrency and persistence defects. TraceRecorder captures JSONL state transitions emitted directly from production artexpot-proto and artexpot-listener code with zero test-side action stubs. everystate CLI exhaustively verifies all nine model configurations in specs/verify.sh and checks live Rust execution traces with everystate conform during cargo test.",
+      "view": "formal-verification",
+      "component": "everystate"
+    }
+  ]
+}
