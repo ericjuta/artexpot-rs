@@ -1,0 +1,10 @@
+{
+  "ARTEXPOT_DECOY_BACKUP_RO": {
+    "buckets": ["backups"],
+    "src": "decoy-backup-ro"
+  },
+  "ARTEXPOT_DECOY_ARTIFACTS_RO": {
+    "buckets": ["backups", "artifacts"],
+    "src": "decoy-artifacts-ro"
+  }
+}

@@ -1,0 +1,9 @@
+.git
+.gitignore
+target
+docs
+specs
+*.md
+*.swp
+*.swo
+.env

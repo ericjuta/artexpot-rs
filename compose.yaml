@@ -1,0 +1,132 @@
+name: artexpot-rs
+
+x-hardened: &hardened
+  user: "10001:10001"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=16m
+  networks:
+    - artexpot-net
+
+services:
+  artexpot-init:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: artexpot-ctl
+    entrypoint:
+      - /usr/local/bin/init-state.sh
+    environment:
+      ARTEXPOT_STATE: /state
+      ARTEXPOT_V2_PATH: ${ARTEXPOT_V2_PATH:-/v2/telemetry}
+      ARTEXPOT_V2_LIFE: ${ARTEXPOT_V2_LIFE:-3600}
+      ARTEXPOT_INIT_CANARY: ${ARTEXPOT_INIT_CANARY:-}
+    volumes:
+      - artexpot-state:/state
+    restart: "no"
+
+  artexpot-server:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: artexpot-server
+    command:
+      - --listen=0.0.0.0:18080
+      - --log=/state/callbacks.jsonl
+      - --v2-dir=/state/c2/v2
+    depends_on:
+      artexpot-init:
+        condition: service_completed_successfully
+    ports:
+      - "${ARTEXPOT_BIND_IP:-127.0.0.1}:${ARTEXPOT_SERVER_PORT:-18080}:18080"
+    volumes:
+      - artexpot-state:/state
+    healthcheck:
+      # Check kernel TCP_LISTEN table for port 18080 (0x46A0) without generating decoy callback log noise.
+      test: ["CMD-SHELL", "grep -qsiE ':46A0 [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  artexpot-s3:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: artexpot-s3
+    command:
+      - --listen=0.0.0.0:18090
+      - --root=/decoy/buckets
+      - --creds-json=/decoy/creds.json
+      - --log=/var/log/artexpot-s3/s3_access.jsonl
+    ports:
+      - "${ARTEXPOT_BIND_IP:-127.0.0.1}:${ARTEXPOT_S3_PORT:-18090}:18090"
+    volumes:
+      - ./deploy/s3:/decoy:ro
+      - artexpot-s3-logs:/var/log/artexpot-s3
+    healthcheck:
+      # Check kernel TCP_LISTEN table for port 18090 (0x46AA) without generating S3 access log noise.
+      test: ["CMD-SHELL", "grep -qsiE ':46AA [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  artexpot-listener:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: artexpot-listener
+    command:
+      - --listen=0.0.0.0:62311
+      - --conf-dir=/etc/artexpot-listener
+      - --log-dir=/var/log/artexpot-listener
+      - --probe-hold-secs=${ARTEXPOT_PROBE_HOLD_SECS:-30}
+      - --passive-linger-secs=${ARTEXPOT_PASSIVE_LINGER_SECS:-30}
+    ports:
+      - "${ARTEXPOT_BIND_IP:-127.0.0.1}:${ARTEXPOT_LISTENER_PORT:-62311}:62311"
+    volumes:
+      - artexpot-listener-conf:/etc/artexpot-listener
+      - artexpot-listener-logs:/var/log/artexpot-listener
+    healthcheck:
+      # Check kernel TCP_LISTEN table for port 62311 (0xF367) without triggering tarpit probe holds.
+      test: ["CMD-SHELL", "grep -qsiE ':F367 [0-9A-F]+:0000 0A ' /proc/net/tcp /proc/net/tcp6"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+  artexpot-ctl:
+    <<: *hardened
+    profiles:
+      - operator
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: artexpot-ctl
+    environment:
+      ARTEXPOT_STATE: /state
+    volumes:
+      - artexpot-state:/state
+    restart: "no"
+
+volumes:
+  artexpot-state:
+  artexpot-s3-logs:
+  artexpot-listener-conf:
+  artexpot-listener-logs:
+
+networks:
+  artexpot-net:
+    driver: bridge

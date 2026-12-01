@@ -51,6 +51,12 @@ ISODIA_WALKTHROUGHS_DIR="$(pwd)/docs/walkthrough" bun start
 ## Workspace Layout
 
 ```text
+Dockerfile                  Multi-stage build targeting artexpot-server, artexpot-s3,
+                            artexpot-listener, and artexpot-ctl (non-root uid 10001)
+compose.yaml                Hardened local defensive stack (loopback-only defaults)
+deploy/                     Idempotent state init script, read-only S3 decoy fixtures,
+                            and listener allowlist template
+docs/walkthrough/           Isodia architecture walkthrough snapshot, checksum, and cards
 specs/                      TLA+ specifications, fixed + buggy configs, verify.sh
 crates/
   artexpot-proto/           MODP-2048 DH, SHA256-CTR/HMAC-SHA256 AEAD, RSA-3072,
@@ -106,6 +112,40 @@ cargo run -p artexpot-ctl -- --state-dir /tmp/artexpot-lab selftest --canary art
 cargo run -p artexpot-ctl -- --state-dir /tmp/artexpot-lab list
 cargo run -p artexpot-ctl -- --state-dir /tmp/artexpot-lab timeline --limit 20
 ```
+
+## Local Container Stack (Docker Compose)
+
+Run `artexpot-server`, `artexpot-s3`, and `artexpot-listener` together as a hardened, loopback-bound local defensive stack:
+
+```sh
+# Optional: customize ports or pre-register a lab canary
+cp .env.example .env
+
+# Build all targets and start the stack (artexpot-init bootstraps /state automatically)
+docker compose up --build -d
+docker compose ps
+```
+
+Default loopback endpoints (`ARTEXPOT_BIND_IP=127.0.0.1`):
+
+- `http://127.0.0.1:18080` — `artexpot-server` (HTTP callback sink + authenticated `/v2/telemetry` endpoint)
+- `http://127.0.0.1:18090` — `artexpot-s3` (read-only decoy S3 buckets from `deploy/s3/`)
+- `tls://127.0.0.1:62311` — `artexpot-listener` (passive TLS 1.2+ tarpit and probe recorder)
+
+Operate against the live shared `flock`-backed state volume with the `operator` profile:
+
+```sh
+docker compose --profile operator run --rm artexpot-ctl register selftest-lab-1 --ttl 3600 --max 1
+docker compose --profile operator run --rm artexpot-ctl list
+docker compose --profile operator run --rm artexpot-ctl timeline --limit 20
+docker compose --profile operator run --rm artexpot-ctl selftest
+```
+
+Security defaults in [`compose.yaml`](compose.yaml) and [`Dockerfile`](Dockerfile):
+
+- Non-root `artexpot` user (`10001:10001`), read-only root filesystems, `cap_drop: [ALL]`, and `no-new-privileges:true`.
+- Compartmented named volumes (`artexpot-state`, `artexpot-s3-logs`, `artexpot-listener-conf`, `artexpot-listener-logs`) so `artexpot-s3` and `artexpot-listener` never mount server private keys.
+- Silent `/proc/net/tcp` listening-socket healthchecks so container probes never pollute `callbacks.jsonl`, `s3_access.jsonl`, or `sessions.jsonl`.
 
 ## License & Attribution
 

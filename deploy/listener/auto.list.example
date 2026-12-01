@@ -1,0 +1,5 @@
+# Optional allowlist of CIDRs whose authenticated TLS hellos record passive transcripts.
+# By default artexpot-listener allows only loopback (127.0.0.0/8 and ::1/128) and silently
+# tarpits all other peers with 0 bytes returned.
+127.0.0.0/8
+::1/128

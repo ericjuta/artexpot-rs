@@ -1,0 +1,4 @@
+# Inert decoy object served read-only by artexpot-s3.
+snapshot_id=decoy-2026-12-01
+retention_days=30
+checksum_sha256=0000000000000000000000000000000000000000000000000000000000000000
